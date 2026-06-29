@@ -1,0 +1,24 @@
+{
+  "memoryRoot": "../example-vault/memory",
+  "wikiRoot": "../example-vault/wiki",
+  "gitRepo": "../example-vault/memory",
+  "allowedClients": ["openclaw", "claude", "codex", "external:*"],
+  "masterFiles": ["MEMORY.md"],
+  "masterDirs": ["wiki/syntheses/"],
+  "namespaces": {
+    "openclaw": {
+      "write": ["memory/openclaw/", "wiki/inbox/openclaw/", "wiki/syntheses/"],
+      "masterWrite": true
+    },
+    "claude": {
+      "write": ["memory/claude/", "wiki/inbox/claude/"]
+    },
+    "codex": {
+      "write": ["memory/codex/", "wiki/inbox/codex/"]
+    },
+    "external": {
+      "write": ["memory/external/", "wiki/inbox/external/"],
+      "prefix": "external"
+    }
+  }
+}

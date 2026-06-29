@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "python3",
+      "args": ["/path/to/mcp-memory/src/server.py"],
+      "env": {
+        "MCP_MEMORY_CLIENT_ID": "claude",
+        "MCP_MEMORY_ROOT": "/path/to/memory-root",
+        "MCP_WIKI_ROOT": "/path/to/wiki-root"
+      }
+    }
+  }
+}
