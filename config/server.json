@@ -1,10 +1,10 @@
 {
-  "memoryRoot": "../example-vault/memory",
-  "wikiRoot": "../example-vault/wiki",
-  "gitRepo": "../example-vault/memory",
+  "memoryRoot": "/path/to/your/workspace",
+  "wikiRoot": "/path/to/your/wiki",
+  "gitRepo": "/path/to/your/workspace",
   "allowedClients": ["openclaw", "claude", "codex", "external:*"],
   "masterFiles": ["MEMORY.md"],
-  "masterDirs": ["wiki/syntheses/"],
+  "masterDirs": ["/path/to/your/wiki/syntheses/"],
   "namespaces": {
     "openclaw": {
       "write": ["memory/openclaw/", "wiki/inbox/openclaw/", "wiki/syntheses/"],

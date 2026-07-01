@@ -1,12 +1,24 @@
-# Add a New MCP Memory Client
+# Подключение нового MCP-клиента
 
-## 1. Register the identity
+## Шаг 1: Регистрация в server.json
 
-Edit `config/server.json` or your custom config:
+Добавить identity в `/path/to/mcp-memory/config/server.json`:
 
 ```json
 {
-  "allowedClients": ["openclaw", "claude", "codex", "external:*", "my-agent"],
+  "allowedClients": ["openclaw", "claude", "codex", "external:*", "ваш-клиент"],
+  "namespaces": {
+    "ваш-клиент": {
+      "write": ["memory/external/ваш-клиент/", "wiki/inbox/external/ваш-клиент/"]
+    }
+  }
+}
+```
+
+Если это долгосрочный клиент (не external), добавить его как ключ верхнего уровня:
+
+```json
+{
   "namespaces": {
     "my-agent": {
       "write": ["memory/my-agent/", "wiki/inbox/my-agent/"]
@@ -15,46 +27,57 @@ Edit `config/server.json` or your custom config:
 }
 ```
 
-For untrusted or ad-hoc clients, prefer the `external:<name>` convention. The
-default config already allows `external:*`.
-
-## 2. Create namespace directories
+## Шаг 2: Создать namespace-директории
 
 ```bash
-mkdir -p /path/to/memory-root/memory/external/my-agent
-mkdir -p /path/to/wiki-root/inbox/external/my-agent
+mkdir -p /path/to/your/workspace/memory/external/ваш-клиент
+mkdir -p /path/to/your/wiki/inbox/external/ваш-клиент
 ```
 
-## 3. Pin the client identity
+## Шаг 3: Подключить клиента
 
-Run the server with `MCP_MEMORY_CLIENT_ID`. This env value is authoritative and
-overrides any `client_id` passed inside tool arguments.
+### Вариант A: stdio (локально)
 
 ```bash
-MCP_MEMORY_CLIENT_ID=external:my-agent \
-MCP_MEMORY_ROOT=/path/to/memory-root \
-MCP_WIKI_ROOT=/path/to/wiki-root \
 python3 /path/to/mcp-memory/src/server.py
 ```
 
-## 4. Smoke test
+Клиент запускает сервер как subprocess и общается через stdin/stdout.
 
+### Вариант B: Unix socket + SSH tunnel (удалённо)
+
+На сервере:
 ```bash
-printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_status","arguments":{}}}' \
-  | MCP_MEMORY_CLIENT_ID=external:my-agent python3 /path/to/mcp-memory/src/server.py
+python3 /path/to/mcp-memory/src/server.py --socket /path/to/mcp-memory/mcp-memory.sock
 ```
 
-## Default external permissions
+На клиенте — SSH tunnel:
+```bash
+ssh -L /tmp/mcp-memory.sock:localhost:/path/to/mcp-memory/mcp-memory.sock user@server
+```
 
-External clients can:
+Или через Tailscale:
+```bash
+# Tailscale serve на сервере
+tailscale serve --bg /path/to/mcp-memory/mcp-memory.sock
+```
 
-- Read memory and wiki files through safe tools.
-- Write to their own namespace.
-- Create proposals for master memory changes.
+## Шаг 4: Проверка
 
-External clients cannot:
+```bash
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_status","arguments":{"client_id":"ваш-клиент"}}}' | python3 /path/to/mcp-memory/src/server.py
+```
 
-- Write directly to `MEMORY.md`.
-- Write directly to `wiki/syntheses/`.
-- Write into another client's namespace.
+Ожидаемый ответ: `{"status": "ok", "client": "external:ваш-клиент", ...}` или namespace-статистика.
+
+## Права по умолчанию для external
+
+External-клиенты могут:
+- Читать всё (через `memory_search`, `memory_get`, `wiki_get`)
+- Писать только в свой namespace (`memory/external/<name>/`, `wiki/inbox/external/<name>/`)
+- Создавать proposals (`memory_propose_update`)
+
+External-клиенты НЕ могут:
+- Писать в `MEMORY.md`
+- Писать в `wiki/syntheses/`
+- Писать в чужие namespace

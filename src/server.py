@@ -2,7 +2,7 @@
 """
 MCP Memory Server — общая память для OpenClaw, Codex, Claude Code.
 
-Запуск: python3 src/server.py
+Запуск: python3 /path/to/mcp-memory/src/server.py
 Клиенты подключаются через stdio.
 
 Identity клиента задаётся через MCP_MEMORY_CLIENT_ID при запуске сервера.
@@ -14,32 +14,29 @@ import json
 import os
 import sys
 import fcntl
+import logging
 import subprocess
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+logger = logging.getLogger("mcp-memory")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(handler)
+logger.propagate = False
+
 # ── Конфигурация ──────────────────────────────────────────────────────────────
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_CONFIG_ENV = os.environ.get("MCP_MEMORY_CONFIG")
-CONFIG_PATH = Path(_CONFIG_ENV).expanduser() if _CONFIG_ENV else PROJECT_ROOT / "config" / "server.json"
-if not CONFIG_PATH.is_absolute():
-    CONFIG_PATH = Path.cwd() / CONFIG_PATH
-CONFIG_PATH = CONFIG_PATH.resolve(strict=False)
-CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+CONFIG_PATH = Path(__file__).parent.parent / "config" / "server.json"
+CONFIG = json.loads(CONFIG_PATH.read_text())
 
-def _configured_path(key: str, env_name: str, default: str | Path) -> Path:
-    raw = os.environ.get(env_name) or CONFIG.get(key) or default
-    path = Path(str(raw)).expanduser()
-    if path.is_absolute():
-        return path
-    return (CONFIG_PATH.parent / path).resolve(strict=False)
-
-MEMORY_ROOT = _configured_path("memoryRoot", "MCP_MEMORY_ROOT", PROJECT_ROOT / "example-vault" / "memory")
-WIKI_ROOT = _configured_path("wikiRoot", "MCP_WIKI_ROOT", PROJECT_ROOT / "example-vault" / "wiki")
-GIT_REPO = _configured_path("gitRepo", "MCP_MEMORY_GIT_REPO", MEMORY_ROOT)
+MEMORY_ROOT = Path(CONFIG["memoryRoot"])
+WIKI_ROOT = Path(CONFIG["wikiRoot"])
+GIT_REPO = Path(CONFIG["gitRepo"])
 
 # Жёстко заданная identity клиента из env спавна. Если установлена — она
 # АВТОРИТЕТНА: переданный в вызове параметр client_id игнорируется и для
@@ -51,12 +48,12 @@ PINNED_CLIENT_ID = os.environ.get("MCP_MEMORY_CLIENT_ID") or None
 
 # ── JSON-RPC over stdio ───────────────────────────────────────────────────────
 
-def send_response(req_id: Any, result: Any):
+def send_response(req_id: Any, result: Any) -> None:
     """Отправляет JSON-RPC response в stdout."""
     msg = {"jsonrpc": "2.0", "id": req_id, "result": result}
     print(json.dumps(msg), flush=True)
 
-def send_error(req_id: Any, code: int, message: str):
+def send_error(req_id: Any, code: int, message: str) -> None:
     """Отправляет JSON-RPC error в stdout."""
     msg = {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
     print(json.dumps(msg), flush=True)
@@ -111,7 +108,7 @@ def client_id_to_namespace(client_id: str) -> tuple[str, Path, list[Path]]:
         return client_id, MEMORY_ROOT, write_dirs
     raise ValueError(f"Unknown client_id: {client_id}")
 
-def ensure_dir(path: Path):
+def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 def today() -> str:
@@ -120,17 +117,18 @@ def today() -> str:
 def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def file_lock(path: Path):
+def file_lock(path: Path) -> int:
     """Acquire exclusive file lock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT)
     fcntl.flock(fd, fcntl.LOCK_EX)
     return fd
 
-def file_unlock(fd: int):
+def file_unlock(fd: int) -> None:
     fcntl.flock(fd, fcntl.LOCK_UN)
     os.close(fd)
 
-def git_commit(path: Path, message: str, client_id: str):
+def git_commit(path: Path, message: str, client_id: str) -> str | None:
     """Делает git add + commit, если репозиторий инициализирован."""
     repo = None
     for candidate in (WIKI_ROOT, GIT_REPO):
@@ -138,51 +136,75 @@ def git_commit(path: Path, message: str, client_id: str):
             repo = candidate
             break
     if repo is None:
-        return
+        return None
 
     relative_path = path.resolve(strict=False).relative_to(repo.resolve(strict=False))
     try:
-        subprocess.run(
+        added = subprocess.run(
             ["git", "-C", str(repo), "add", "--", str(relative_path)],
             capture_output=True, check=False
         )
+        if added.returncode != 0:
+            error = added.stderr.decode("utf-8", errors="replace") if isinstance(added.stderr, bytes) else (added.stderr or "")
+            logger.error("git add завершился ошибкой для %s: %s", path, error.strip())
+            return error.strip() or f"git add завершился с кодом {added.returncode}"
         changed = subprocess.run(
             ["git", "-C", str(repo), "diff", "--cached", "--quiet", "--", str(relative_path)],
             capture_output=True, check=False
         )
         if changed.returncode == 0:
-            return
-        subprocess.run(
+            return None
+        committed = subprocess.run(
             [
                 "git", "-C", str(repo), "commit", "--only",
                 "-m", f"{message} [{client_id}]", "--", str(relative_path),
             ],
             capture_output=True, check=False
         )
-    except Exception:
-        pass
+        if committed.returncode != 0:
+            error = committed.stderr.decode("utf-8", errors="replace") if isinstance(committed.stderr, bytes) else (committed.stderr or "")
+            logger.error("git commit завершился ошибкой для %s: %s", path, error.strip())
+            return error.strip() or f"git commit завершился с кодом {committed.returncode}"
+    except Exception as e:
+        logger.error("git commit не выполнен для %s: %s", path, e)
+        return str(e)
+    return None
 
-def git_commit_tree(repo: Path, page_path: Path, message: str, client_id: str):
+def git_commit_tree(repo: Path, page_path: Path, message: str, client_id: str) -> str | None:
     """Коммит после wiki-compile: отслеживаемые изменения (git add -u) + сама страница.
     НЕ использует git add -A, чтобы не засосать untracked-вложения (_attachments и т.п.)."""
     if not (repo / ".git").exists() or not _is_under(page_path, repo):
-        return
+        return None
     try:
-        subprocess.run(["git", "-C", str(repo), "add", "-u"], capture_output=True, check=False)
+        added_tracked = subprocess.run(["git", "-C", str(repo), "add", "-u"], capture_output=True, check=False)
+        if added_tracked.returncode != 0:
+            error = added_tracked.stderr.decode("utf-8", errors="replace") if isinstance(added_tracked.stderr, bytes) else (added_tracked.stderr or "")
+            logger.error("git add -u завершился ошибкой для %s: %s", repo, error.strip())
+            return error.strip() or f"git add -u завершился с кодом {added_tracked.returncode}"
         rel = page_path.resolve(strict=False).relative_to(repo.resolve(strict=False))
-        subprocess.run(["git", "-C", str(repo), "add", "--", str(rel)], capture_output=True, check=False)
+        added_page = subprocess.run(["git", "-C", str(repo), "add", "--", str(rel)], capture_output=True, check=False)
+        if added_page.returncode != 0:
+            error = added_page.stderr.decode("utf-8", errors="replace") if isinstance(added_page.stderr, bytes) else (added_page.stderr or "")
+            logger.error("git add завершился ошибкой для %s: %s", page_path, error.strip())
+            return error.strip() or f"git add завершился с кодом {added_page.returncode}"
         changed = subprocess.run(
             ["git", "-C", str(repo), "diff", "--cached", "--quiet"],
             capture_output=True, check=False
         )
         if changed.returncode == 0:
-            return
-        subprocess.run(
+            return None
+        committed = subprocess.run(
             ["git", "-C", str(repo), "commit", "-m", f"{message} [{client_id}]"],
             capture_output=True, check=False
         )
-    except Exception:
-        pass
+        if committed.returncode != 0:
+            error = committed.stderr.decode("utf-8", errors="replace") if isinstance(committed.stderr, bytes) else (committed.stderr or "")
+            logger.error("git commit завершился ошибкой для %s: %s", page_path, error.strip())
+            return error.strip() or f"git commit завершился с кодом {committed.returncode}"
+    except Exception as e:
+        logger.error("git commit tree не выполнен для %s: %s", page_path, e)
+        return str(e)
+    return None
 
 def _is_under(path: Path, base: Path) -> bool:
     try:
@@ -309,7 +331,68 @@ def _set_frontmatter_field(raw: str, key: str, value: str) -> str:
         lines.append(f"{key}: {value}")
     return "---\n" + "\n".join(lines).rstrip() + "\n---\n" + raw[match.end():]
 
-def _normalize_claims(claims: Any, timestamp: str) -> list[dict]:
+def _yaml_scalar(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (list, dict)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ": "))
+    text = str(value)
+    if not text or text.strip() != text or any(ch in text for ch in ":\n#{}[]&*?!|>'\"%@`"):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    text = raw.strip()
+    if text in ("", "null"):
+        return None
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+def _metadata_lines(metadata: dict[str, Any]) -> list[str]:
+    return ["metadata:"] + [f"  {key}: {_yaml_scalar(value)}" for key, value in metadata.items()]
+
+def _merge_daily_metadata(raw: str, metadata: dict[str, Any]) -> str:
+    if not metadata:
+        return raw
+
+    match = re.match(r"\A---\n(.*?)\n---\n", raw, flags=re.S)
+    if match:
+        frontmatter_lines = match.group(1).splitlines()
+        body = raw[match.end():]
+    else:
+        frontmatter_lines = []
+        body = raw
+
+    start = next((index for index, line in enumerate(frontmatter_lines) if re.match(r"^metadata\s*:", line)), None)
+    existing_metadata: dict[str, Any] = {}
+    if start is not None:
+        end = start + 1
+        while end < len(frontmatter_lines):
+            line = frontmatter_lines[end]
+            if line.strip() and not line.startswith((" ", "\t")) and re.match(r"^[A-Za-z0-9_-]+\s*:", line):
+                break
+            item = re.match(r"^\s+([^:#]+):\s*(.*)$", line)
+            if item:
+                existing_metadata[item.group(1).strip()] = _parse_yaml_scalar(item.group(2))
+            end += 1
+        merged = {**existing_metadata, **metadata}
+        frontmatter_lines[start:end] = _metadata_lines(merged)
+    else:
+        frontmatter_lines.extend(_metadata_lines(metadata))
+
+    return "---\n" + "\n".join(frontmatter_lines).rstrip() + "\n---\n" + body
+
+def _normalize_claims(claims: Any, timestamp: str) -> list[dict[str, Any]]:
     if claims is None:
         return []
     if not isinstance(claims, list):
@@ -340,7 +423,7 @@ def _normalize_claims(claims: Any, timestamp: str) -> list[dict]:
         normalized.append(item)
     return normalized
 
-def _insert_claims(raw: str, claims: list[dict]) -> str:
+def _insert_claims(raw: str, claims: list[dict[str, Any]]) -> str:
     if not claims:
         return raw
     match = re.match(r"\A---\n(.*?)\n---\n", raw, flags=re.S)
@@ -383,7 +466,7 @@ def _append_human_note(raw: str, content: str, heading: str = "") -> str:
         return before.rstrip() + "\n\n" + note.rstrip() + "\n" + marker + after
     return raw.rstrip() + "\n\n" + note.rstrip() + "\n"
 
-def _run_wiki_compile() -> dict:
+def _run_wiki_compile() -> dict[str, Any]:
     try:
         res = subprocess.run(
             ["openclaw", "wiki", "compile", "--json"],
@@ -394,8 +477,13 @@ def _run_wiki_compile() -> dict:
                 return {"ok": True, **json.loads(res.stdout)}
             except json.JSONDecodeError:
                 return {"ok": True, "stdout": res.stdout[:2000]}
+        logger.warning("openclaw wiki compile завершился ошибкой: %s", (res.stderr or "").strip())
         return {"ok": False, "returncode": res.returncode, "stderr": res.stderr[:2000]}
+    except FileNotFoundError as e:
+        logger.warning("openclaw wiki compile недоступен: %s", e)
+        return {"ok": False, "error": str(e)}
     except Exception as e:
+        logger.warning("openclaw wiki compile не выполнен: %s", e)
         return {"ok": False, "error": str(e)}
 
 # ── Tool discovery ──────────────────────────────────────────────────────────────
@@ -416,7 +504,7 @@ RG_BIN = _find_rg()
 
 # ── Semantic Search via OpenClaw ────────────────────────────────────────────────
 
-def _openclaw_semantic_search(query: str, max_results: int) -> list[dict]:
+def _openclaw_semantic_search(query: str, max_results: int) -> list[dict[str, Any]]:
     """Поиск через OpenClaw memory search (Gemini embeddings, hybrid mode)."""
     try:
         res = subprocess.run(
@@ -440,11 +528,12 @@ def _openclaw_semantic_search(query: str, max_results: int) -> list[dict]:
                     "source": "openclaw-semantic",
                 })
             return results
-    except Exception:
-        pass
-    return []
+        logger.warning("semantic search недоступен, fallback на ripgrep: %s", (res.stderr or "").strip())
+    except Exception as e:
+        logger.warning("semantic search недоступен, fallback на ripgrep: %s", e)
+    return _ripgrep_search(query, MEMORY_ROOT / "memory", max_results)
 
-def _ripgrep_search(query: str, search_path: Path, max_results: int) -> list[dict]:
+def _ripgrep_search(query: str, search_path: Path, max_results: int) -> list[dict[str, Any]]:
     """Поиск через ripgrep (точный match по ключевым словам)."""
     results = []
     if not search_path.exists():
@@ -491,13 +580,23 @@ def _ripgrep_search(query: str, search_path: Path, max_results: int) -> list[dic
                         "vectorScore": 0,
                         "source": "grep",
                     })
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("ripgrep search не выполнен для %s: %s", search_path, e)
     return results
+
+def _master_search_paths() -> list[Path]:
+    paths: list[Path] = []
+    for entry in CONFIG.get("masterFiles", []):
+        raw = Path(str(entry))
+        paths.append(raw if raw.is_absolute() else MEMORY_ROOT / raw)
+    for entry in CONFIG.get("masterDirs", []):
+        raw = Path(str(entry))
+        paths.append(raw if raw.is_absolute() else WIKI_ROOT / raw)
+    return paths
 
 # ── Tools ────────────────────────────────────────────────────────────────────
 
-def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, client_id: str = "openclaw") -> dict:
+def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, client_id: str = "openclaw") -> dict[str, Any]:
     """
     Поиск по памяти: semantic (OpenClaw + Gemini) для memory, ripgrep для wiki.
 
@@ -505,9 +604,9 @@ def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, cli
       - "memory" — только OpenClaw semantic search (Gemini embeddings)
       - "wiki"    — ripgrep по wiki/
       - "all"     — оба вместе
-      - "master"  — ripgrep по MEMORY.md
+      - "master"  — ripgrep по masterFiles и masterDirs
     """
-    results = []
+    results: list[dict[str, Any]] = []
 
     if corpus in ("all", "memory"):
         results.extend(_openclaw_semantic_search(query, maxResults))
@@ -515,12 +614,13 @@ def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, cli
     if corpus in ("all", "wiki"):
         results.extend(_ripgrep_search(query, WIKI_ROOT, maxResults))
 
-    if corpus in ("all", "master"):
-        results.extend(_ripgrep_search(query, MEMORY_ROOT / "MEMORY.md", maxResults))
+    if corpus == "master":
+        for path in _master_search_paths():
+            results.extend(_ripgrep_search(query, path, maxResults))
 
     # Dedupe по абсолютному пути
-    seen = {}
-    deduped = []
+    seen: dict[str, bool] = {}
+    deduped: list[dict[str, Any]] = []
     for r in results:
         key = r["abs_path"]
         if key not in seen:
@@ -529,7 +629,7 @@ def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, cli
 
     return {"results": deduped[:maxResults], "query": query, "corpus": corpus}
 
-def tool_memory_get(path: str, from_line: int = 1, lines: int = 100, client_id: str = "openclaw") -> dict:
+def tool_memory_get(path: str, from_line: int = 1, lines: int = 100, client_id: str = "openclaw") -> dict[str, Any]:
     """Читает файл памяти. Только в пределах memory/wiki root, без traversal и секретов."""
     raw = str(path).strip()
     src = Path(raw)
@@ -538,7 +638,7 @@ def tool_memory_get(path: str, from_line: int = 1, lines: int = 100, client_id: 
     else:
         # имена из memory_list бывают относительно MEMORY_ROOT и относительно memory/
         candidates = [MEMORY_ROOT / raw, MEMORY_ROOT / "memory" / raw, WIKI_ROOT / raw]
-    full_path = None
+    full_path: Path | None = None
     for c in candidates:
         rc = c.resolve(strict=False)
         if rc.exists() and rc.is_file():
@@ -567,7 +667,7 @@ def tool_memory_get(path: str, from_line: int = 1, lines: int = 100, client_id: 
     except Exception as e:
         return {"error": str(e), "content": ""}
 
-def tool_memory_append(client_id: str, content: str, metadata: Optional[dict] = None) -> dict:
+def tool_memory_append(client_id: str, content: str, metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Добавляет запись в daily note агента."""
     try:
         ns_type, _, write_dirs = client_id_to_namespace(client_id)
@@ -594,52 +694,67 @@ def tool_memory_append(client_id: str, content: str, metadata: Optional[dict] = 
             existing = target_file.read_text(encoding="utf-8")
         else:
             existing = f"# {today_str} — {ns_type}\n"
+        if isinstance(metadata, dict) and metadata:
+            existing = _merge_daily_metadata(existing, metadata)
         target_file.write_text(existing + entry + "\n", encoding="utf-8")
     finally:
         file_unlock(fd)
 
-    git_commit(target_file, f"memory: append from {ns_type}", ns_type)
+    git_error = git_commit(target_file, f"memory: append from {ns_type}", ns_type)
 
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "file": str(target_file),
         "client": ns_type,
         "date": today_str,
     }
+    if git_error:
+        result["gitError"] = git_error
+    return result
 
-def tool_memory_list(corpus: str = "memory", pattern: str = "*.md", client_id: str = "openclaw") -> dict:
+def _list_files_in_base(base: Path, rel_root: Path, pattern: str) -> list[Path]:
+    if not base.exists():
+        return []
+    return [
+        f for f in base.rglob(pattern)
+        if f.is_file() and _is_under(f, rel_root)
+    ]
+
+def tool_memory_list(corpus: str = "memory", pattern: str = "*.md", client_id: str = "openclaw") -> dict[str, Any]:
     """Список файлов в корпусе. Имена для memory/all резолвятся напрямую через memory_get."""
     norm_pattern = pattern.replace("\\", "/")
     if norm_pattern.startswith("/") or ".." in norm_pattern.split("/"):
         return {"files": [], "corpus": corpus, "error": "invalid pattern"}
     if corpus == "memory":
-        base, rel_root = MEMORY_ROOT / "memory", MEMORY_ROOT
+        roots = [(MEMORY_ROOT / "memory", MEMORY_ROOT)]
     elif corpus == "wiki":
-        base, rel_root = WIKI_ROOT, WIKI_ROOT
+        roots = [(WIKI_ROOT, WIKI_ROOT)]
+    elif corpus == "all":
+        roots = [(MEMORY_ROOT / "memory", MEMORY_ROOT), (WIKI_ROOT, WIKI_ROOT)]
     else:
-        base, rel_root = MEMORY_ROOT, MEMORY_ROOT
-
-    if not base.exists():
-        return {"files": [], "corpus": corpus}
+        return {"files": [], "corpus": corpus, "error": "invalid corpus"}
 
     try:
-        rel_resolved = rel_root.resolve(strict=False)
-        all_files = [
-            f for f in base.rglob(pattern)
-            if f.is_file() and _is_under(f, rel_root)
+        all_items: list[tuple[Path, Path]] = []
+        for base, rel_root in roots:
+            all_items.extend((f, rel_root) for f in _list_files_in_base(base, rel_root, pattern))
+        all_items.sort(key=lambda item: str(item[0]))
+        files = all_items[:100]
+        rendered = [
+            str(f.resolve(strict=False).relative_to(rel_root.resolve(strict=False)))
+            for f, rel_root in files
         ]
-        files = all_files[:100]
         return {
-            "files": [str(f.resolve(strict=False).relative_to(rel_resolved)) for f in files],
+            "files": rendered,
             "corpus": corpus,
             "pattern": pattern,
-            "count": len(all_files),
-            "truncated": len(all_files) > 100,
+            "count": len(all_items),
+            "truncated": len(all_items) > 100,
         }
     except Exception as e:
         return {"files": [], "error": str(e)}
 
-def tool_wiki_get(slug: str, client_id: str = "openclaw") -> dict:
+def tool_wiki_get(slug: str, client_id: str = "openclaw") -> dict[str, Any]:
     """Читает wiki-страницу по slug. Только в пределах wiki root, без traversal."""
     try:
         ns_type, _, _ = client_id_to_namespace(client_id)
@@ -664,13 +779,13 @@ def tool_wiki_get(slug: str, client_id: str = "openclaw") -> dict:
 def tool_wiki_update(
     slug: str,
     content: str = "",
-    claims: Optional[list[dict]] = None,
+    claims: Optional[list[dict[str, Any]]] = None,
     title: str = "",
     heading: str = "",
     client_id: str = "openclaw",
     create: bool = True,
     refresh: bool = True,
-) -> dict:
+) -> dict[str, Any]:
     """Создаёт/обновляет wiki-страницу: human note и/или structured claims."""
     if not content.strip() and not claims:
         return {"error": "content or claims is required"}
@@ -707,9 +822,9 @@ def tool_wiki_update(
     compile_result = _run_wiki_compile() if refresh else {"ok": None, "skipped": True}
 
     # Коммитим ПОСЛЕ compile, чтобы захватить и страницу, и перегенерированные digest/reports.
-    git_commit_tree(WIKI_ROOT, path, f"wiki: update {path.name}", ns_type)
+    git_error = git_commit_tree(WIKI_ROOT, path, f"wiki: update {path.name}", ns_type)
 
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "file": str(path),
         "client": ns_type,
@@ -718,8 +833,11 @@ def tool_wiki_update(
         "claimsAdded": len(normalized_claims),
         "compiled": compile_result,
     }
+    if git_error:
+        result["gitError"] = git_error
+    return result
 
-def tool_memory_propose_update(target: str, content: str, rationale: str, client_id: str = "openclaw") -> dict:
+def tool_memory_propose_update(target: str, content: str, rationale: str, client_id: str = "openclaw") -> dict[str, Any]:
     """Создаёт proposal для изменения master-памяти."""
     try:
         ns_type, _, write_dirs = client_id_to_namespace(client_id)
@@ -769,28 +887,42 @@ def tool_memory_propose_update(target: str, content: str, rationale: str, client
 """
     path = proposals_dir / filename
     path.write_text(body, encoding="utf-8")
-    git_commit(path, f"proposal: {target}", ns_type)
+    git_error = git_commit(path, f"proposal: {target}", ns_type)
 
-    return {
+    result: dict[str, Any] = {
         "status": "proposed",
         "file": str(path),
         "target": target,
         "author": ns_type,
     }
+    if git_error:
+        result["gitError"] = git_error
+    return result
 
-def tool_memory_status(client_id: str = "openclaw") -> dict:
+def tool_memory_status(client_id: str = "openclaw") -> dict[str, Any]:
     """Статус памяти: что есть, где что лежит."""
-    status = {
+    status: dict[str, Any] = {
         "timestamp": now_iso(),
         "memoryRoot": str(MEMORY_ROOT),
         "wikiRoot": str(WIKI_ROOT),
         "namespaces": {},
     }
-    for ns_name in ["openclaw", "claude", "codex"]:
-        d = MEMORY_ROOT / f"memory/{ns_name}"
-        count = len(list(d.glob("*.md"))) if d.exists() else 0
-        status["namespaces"][ns_name] = {"dailyCount": count, "dir": str(d)}
     root_dir = MEMORY_ROOT / "memory"
+    if root_dir.exists():
+        for item in sorted(root_dir.iterdir(), key=lambda p: p.name):
+            if not item.is_dir() or item.name == "external":
+                continue
+            count = len(list(item.glob("*.md")))
+            status["namespaces"][item.name] = {"dailyCount": count, "dir": str(item)}
+
+        external_dir = root_dir / "external"
+        if external_dir.exists():
+            for item in sorted(external_dir.iterdir(), key=lambda p: p.name):
+                if not item.is_dir():
+                    continue
+                count = len(list(item.glob("*.md")))
+                status["namespaces"][f"external:{item.name}"] = {"dailyCount": count, "dir": str(item)}
+
     status["legacyRootNotes"] = len(list(root_dir.glob("*.md"))) if root_dir.exists() else 0
     return status
 
@@ -935,7 +1067,7 @@ MCP_TOOLS = [
 
 # ── MCP Protocol ───────────────────────────────────────────────────────────────
 
-def handle_initialize(req: dict) -> dict:
+def handle_initialize(req: dict[str, Any]) -> dict[str, Any]:
     """Обрабатывает initialize request (JSON-RPC)."""
     return {
         "protocolVersion": "2024-11-05",
@@ -943,7 +1075,7 @@ def handle_initialize(req: dict) -> dict:
         "serverInfo": {"name": "mcp-memory", "version": "1.0.0"},
     }
 
-def handle_list_tools(req: dict) -> dict:
+def handle_list_tools(req: dict[str, Any]) -> dict[str, Any]:
     if PINNED_CLIENT_ID != "openclaw":
         return {"tools": MCP_TOOLS}
 
@@ -961,7 +1093,7 @@ def handle_list_tools(req: dict) -> dict:
         tools.append(openclaw_tool)
     return {"tools": tools}
 
-def handle_call_tool(req: dict) -> dict:
+def handle_call_tool(req: dict[str, Any]) -> dict[str, Any]:
     """Диспетчеризует вызов tool."""
     params = req.get("params", {})
     name = params.get("name")
@@ -978,13 +1110,15 @@ def handle_call_tool(req: dict) -> dict:
 
     try:
         if name == "memory_get" and "from" in arguments and "from_line" not in arguments:
+            # JSON Schema оставляет историческое имя `from`, а Python-функция
+            # принимает `from_line`, потому что `from` — ключевое слово языка.
             arguments["from_line"] = arguments.pop("from")
         result = TOOLS[name](**arguments)
         return result
     except Exception as e:
         return {"error": str(e)}
 
-def handle_request(req: dict):
+def handle_request(req: dict[str, Any]) -> None:
     """Обрабатывает один JSON-RPC запрос."""
     method = req.get("method")
     req_id = req.get("id")
@@ -1008,7 +1142,7 @@ def handle_request(req: dict):
 
 # ── Main loop ──────────────────────────────────────────────────────────────────
 
-def main():
+def main() -> None:
     # Устанавливаем stdout на unbuffered
     sys.stdout.reconfigure(line_buffering=True)
 
