@@ -2,7 +2,7 @@
 """
 MCP Memory Server — общая память для OpenClaw, Codex, Claude Code.
 
-Запуск: python3 /path/to/mcp-memory/src/server.py
+Запуск: mcp-memory
 Клиенты подключаются через stdio.
 
 Identity клиента задаётся через MCP_MEMORY_CLIENT_ID при запуске сервера.
@@ -31,12 +31,33 @@ logger.propagate = False
 
 # ── Конфигурация ──────────────────────────────────────────────────────────────
 
-CONFIG_PATH = Path(__file__).parent.parent / "config" / "server.json"
-CONFIG = json.loads(CONFIG_PATH.read_text())
+DEFAULT_CONFIG = {
+    "memoryRoot": ".",
+    "wikiRoot": "wiki",
+    "gitRepo": ".",
+    "allowedClients": ["openclaw", "claude", "codex", "external:*"],
+    "masterFiles": ["MEMORY.md"],
+    "masterDirs": ["syntheses/"],
+    "namespaces": {
+        "openclaw": {"write": ["memory/openclaw/", "wiki/inbox/openclaw/", "wiki/syntheses/"], "masterWrite": True},
+        "claude": {"write": ["memory/claude/", "wiki/inbox/claude/"]},
+        "codex": {"write": ["memory/codex/", "wiki/inbox/codex/"]},
+        "external": {"write": ["memory/external/", "wiki/inbox/external/"], "prefix": "external"},
+    },
+}
 
-MEMORY_ROOT = Path(CONFIG["memoryRoot"])
-WIKI_ROOT = Path(CONFIG["wikiRoot"])
-GIT_REPO = Path(CONFIG["gitRepo"])
+_bundled_config = Path(__file__).parent.parent / "config" / "server.json"
+CONFIG_PATH = Path(os.environ["MCP_MEMORY_CONFIG"]).expanduser() if os.environ.get("MCP_MEMORY_CONFIG") else _bundled_config
+CONFIG = json.loads(CONFIG_PATH.read_text()) if CONFIG_PATH.exists() else DEFAULT_CONFIG
+RUNTIME_ROOT = Path(os.environ.get("MCP_MEMORY_ROOT", Path.cwd())).expanduser().resolve()
+
+def _runtime_path(value: str, default_root: Path) -> Path:
+    candidate = Path(value).expanduser()
+    return candidate if candidate.is_absolute() else default_root / candidate
+
+MEMORY_ROOT = _runtime_path(CONFIG["memoryRoot"], RUNTIME_ROOT)
+WIKI_ROOT = _runtime_path(os.environ.get("MCP_MEMORY_WIKI_ROOT", CONFIG["wikiRoot"]), MEMORY_ROOT)
+GIT_REPO = _runtime_path(os.environ.get("MCP_MEMORY_GIT_REPO", CONFIG["gitRepo"]), MEMORY_ROOT)
 
 # Жёстко заданная identity клиента из env спавна. Если установлена — она
 # АВТОРИТЕТНА: переданный в вызове параметр client_id игнорируется и для

@@ -1,0 +1,24 @@
+name: Сообщение об ошибке
+description: Сообщить о воспроизводимой проблеме
+title: "Ошибка: "
+labels: [bug]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Что произошло?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Как воспроизвести?
+      description: Не включайте секреты и персональные данные.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия или commit
+    validations:
+      required: true

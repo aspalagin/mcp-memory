@@ -5,11 +5,17 @@
 ## Быстрый старт
 
 ```bash
-# Запуск сервера (stdio-режим)
-MCP_MEMORY_CLIENT_ID=codex python3 /path/to/mcp-memory/src/server.py
+# Установка в пользовательское окружение Python
+python3 -m pip install --user mcp-memory
+
+# Корень рабочей памяти; по умолчанию используется текущая директория
+export MCP_MEMORY_ROOT="$HOME/my-agent-workspace"
+
+# Запуск сервера в stdio-режиме
+MCP_MEMORY_CLIENT_ID=codex mcp-memory
 
 # Тест вручную (в другом терминале)
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MCP_MEMORY_CLIENT_ID=codex python3 /path/to/mcp-memory/src/server.py
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MCP_MEMORY_CLIENT_ID=codex mcp-memory
 ```
 
 ## Установка как MCP-сервер
@@ -22,9 +28,9 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MCP_MEMORY_C
 {
   "mcpServers": {
     "memory": {
-      "command": "python3",
-      "args": ["/path/to/mcp-memory/src/server.py"],
+      "command": "mcp-memory",
       "env": {
+        "MCP_MEMORY_ROOT": "/path/to/your/workspace",
         "MCP_MEMORY_CLIENT_ID": "claude"
       }
     }
@@ -40,9 +46,9 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MCP_MEMORY_C
 {
   "mcpServers": {
     "memory": {
-      "command": "python3",
-      "args": ["/path/to/mcp-memory/src/server.py"],
+      "command": "mcp-memory",
       "env": {
+        "MCP_MEMORY_ROOT": "/path/to/your/workspace",
         "MCP_MEMORY_CLIENT_ID": "codex"
       }
     }
@@ -50,7 +56,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MCP_MEMORY_C
 }
 ```
 
-OpenClaw подключает тот же сервер через `/path/to/openclaw.json` с
+OpenClaw подключает тот же сервер через свой конфиг с
 `MCP_MEMORY_CLIENT_ID=openclaw`. Значение из env считается авторитетным:
 если модель или клиент передаст другой `client_id` в tool-call, сервер его
 перезапишет env-пином.
@@ -92,12 +98,12 @@ OpenClaw подключает тот же сервер через `/path/to/open
 
 Для подключения рабочей станции:
 
-1. На сервере: запустить сервер на Unix socket.
-2. Через Tailscale / WireGuard / SSH tunnel подключиться к socket.
+1. На сервере: запустить сервер в stdio-режиме через MCP-клиент.
+2. Для удалённой машины использовать transport, который предоставляет этот
+   клиент (например, SSH), не открывая сервер памяти в публичную сеть.
 
 ```bash
-# Сервер слушает на Unix socket
-python3 /path/to/mcp-memory/src/server.py --socket /path/to/mcp-memory/mcp-memory.sock
+MCP_MEMORY_ROOT=/path/to/your/workspace mcp-memory
 ```
 
 ## Tools
@@ -145,6 +151,11 @@ python3 /path/to/mcp-memory/src/server.py --socket /path/to/mcp-memory/mcp-memor
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+`MCP_MEMORY_ROOT` задаёт каталог с `MEMORY.md` и папкой `memory/`.
+`MCP_MEMORY_WIKI_ROOT` (по умолчанию `$MCP_MEMORY_ROOT/wiki`) и
+`MCP_MEMORY_GIT_REPO` при необходимости задают отдельные пути. Для локальной
+настройки можно передать JSON-файл через `MCP_MEMORY_CONFIG`.
 
 ## Структура файлов
 
