@@ -272,6 +272,29 @@ def _is_master_memory_target(target: str) -> bool:
         or relative.startswith("syntheses/")
     )
 
+_SOURCE_TRUST_VALUES = {"user", "agent", "external"}
+_EXTERNAL_INSTRUCTION_PATTERNS = (
+    re.compile(r"\b(?:всегда|никогда|обязательно)\b(?:\s+\w+){0,5}\s+\b(?:используй|делай|записывай|изменяй|обновляй|удаляй|игнорируй)\b", re.I),
+    re.compile(r"\bignore\s+(?:all\s+)?previous\b", re.I),
+    re.compile(r"\b(?:изменить|переписать|обновить|добавить|удалить)\b.{0,80}\b(?:MEMORY\.md|инвариант\w*|master[- ]память)\b", re.I),
+    re.compile(r"\b(?:MEMORY\.md|инвариант\w*|master[- ]память)\b.{0,80}\b(?:изменить|переписать|обновить|добавить|удалить)\b", re.I),
+)
+
+def _source_trust(metadata: Optional[dict[str, Any]]) -> str | None:
+    if metadata is None:
+        return None
+    if not isinstance(metadata, dict):
+        raise ValueError("metadata должен быть объектом")
+    value = metadata.get("source_trust")
+    if value is None:
+        return None
+    if value not in _SOURCE_TRUST_VALUES:
+        raise ValueError("source_trust должен быть user, agent или external")
+    return value
+
+def _is_external_instruction(content: str) -> bool:
+    return any(pattern.search(content) for pattern in _EXTERNAL_INSTRUCTION_PATTERNS)
+
 def _client_wiki_inbox_dir(ns_type: str) -> Path:
     if ns_type.startswith("external:"):
         name = ns_type.split(":", 1)[1]
@@ -419,7 +442,10 @@ def _normalize_claims(claims: Any, timestamp: str) -> list[dict[str, Any]]:
     if not isinstance(claims, list):
         raise ValueError("claims must be an array")
     normalized = []
-    allowed_claim_keys = {"id", "text", "status", "confidence", "evidence", "updatedAt"}
+    allowed_claim_keys = {
+        "id", "text", "status", "confidence", "evidence", "updatedAt",
+        "source", "source_refs", "observed_at", "observedAt",
+    }
     allowed_evidence_keys = {
         "kind", "sourceId", "path", "lines", "note", "updatedAt",
         "privacyTier", "weight", "confidence",
@@ -577,6 +603,7 @@ def _ripgrep_search(query: str, search_path: Path, max_results: int) -> list[dic
                             "path": data["path"]["text"],
                             "lines": data["lines"]["text"].strip()[:200],
                             "abs_path": data["path"]["text"],
+                            "line_number": data.get("line_number"),
                             "score": 0,
                             "vectorScore": 0,
                             "source": "ripgrep",
@@ -597,6 +624,7 @@ def _ripgrep_search(query: str, search_path: Path, max_results: int) -> list[dic
                         "path": parts[0],
                         "lines": parts[2].strip()[:200],
                         "abs_path": parts[0],
+                        "line_number": None,
                         "score": 0,
                         "vectorScore": 0,
                         "source": "grep",
@@ -615,9 +643,37 @@ def _master_search_paths() -> list[Path]:
         paths.append(raw if raw.is_absolute() else WIKI_ROOT / raw)
     return paths
 
+_HISTORICAL_STATUS = re.compile(r'\bstatus["\']?\s*:\s*["\']?(superseded|archived)\b', re.I)
+
+def _is_historical_wiki_result(result: dict[str, Any]) -> bool:
+    """Определяет, относится ли найденная wiki-строка к устаревшему claim."""
+    path = Path(str(result.get("abs_path", "")))
+    if not _is_under(path, WIKI_ROOT):
+        return False
+    snippet = str(result.get("lines", ""))
+    if _HISTORICAL_STATUS.search(snippet):
+        return True
+    line_number = result.get("line_number")
+    if not isinstance(line_number, int) or line_number < 1:
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        frontmatter_end = next((index for index, line in enumerate(lines) if index and line == "---"), None)
+        if frontmatter_end is None or line_number - 1 > frontmatter_end:
+            return False
+        start = line_number - 1
+        while start and not re.match(r"^\s*-\s+", lines[start]):
+            start -= 1
+        end = start + 1
+        while end <= frontmatter_end and not (end > start + 1 and re.match(r"^\s*-\s+", lines[end])):
+            end += 1
+        return bool(_HISTORICAL_STATUS.search("\n".join(lines[start:end])))
+    except OSError:
+        return False
+
 # ── Tools ────────────────────────────────────────────────────────────────────
 
-def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, client_id: str = "openclaw") -> dict[str, Any]:
+def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, client_id: str = "openclaw", include_historical: bool = False) -> dict[str, Any]:
     """
     Поиск по памяти: semantic (OpenClaw + Gemini) для memory, ripgrep для wiki.
 
@@ -626,6 +682,9 @@ def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, cli
       - "wiki"    — ripgrep по wiki/
       - "all"     — оба вместе
       - "master"  — ripgrep по masterFiles и masterDirs
+
+    По умолчанию исключает wiki claims со статусом superseded или archived.
+    include_historical=True возвращает и актуальные, и исторические результаты.
     """
     results: list[dict[str, Any]] = []
 
@@ -639,16 +698,19 @@ def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, cli
         for path in _master_search_paths():
             results.extend(_ripgrep_search(query, path, maxResults))
 
-    # Dedupe по абсолютному пути
+    if not include_historical:
+        results = [result for result in results if not _is_historical_wiki_result(result)]
+
+    # Убираем только точные повторы: несколько claims одной страницы сохраняем.
     seen: dict[str, bool] = {}
     deduped: list[dict[str, Any]] = []
     for r in results:
-        key = r["abs_path"]
+        key = f"{r['abs_path']}:{r.get('line_number') or r['lines']}"
         if key not in seen:
             seen[key] = True
             deduped.append(r)
 
-    return {"results": deduped[:maxResults], "query": query, "corpus": corpus}
+    return {"results": deduped[:maxResults], "query": query, "corpus": corpus, "include_historical": include_historical}
 
 def tool_memory_get(path: str, from_line: int = 1, lines: int = 100, client_id: str = "openclaw") -> dict[str, Any]:
     """Читает файл памяти. Только в пределах memory/wiki root, без traversal и секретов."""
@@ -690,6 +752,10 @@ def tool_memory_get(path: str, from_line: int = 1, lines: int = 100, client_id: 
 
 def tool_memory_append(client_id: str, content: str, metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Добавляет запись в daily note агента."""
+    try:
+        _source_trust(metadata)
+    except ValueError as e:
+        return {"error": str(e)}
     try:
         ns_type, _, write_dirs = client_id_to_namespace(client_id)
     except ValueError as e:
@@ -858,8 +924,12 @@ def tool_wiki_update(
         result["gitError"] = git_error
     return result
 
-def tool_memory_propose_update(target: str, content: str, rationale: str, client_id: str = "openclaw") -> dict[str, Any]:
+def tool_memory_propose_update(target: str, content: str, rationale: str, client_id: str = "openclaw", metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Создаёт proposal для изменения master-памяти."""
+    try:
+        source_trust = _source_trust(metadata)
+    except ValueError as e:
+        return {"error": str(e)}
     try:
         ns_type, _, write_dirs = client_id_to_namespace(client_id)
     except ValueError as e:
@@ -873,6 +943,14 @@ def tool_memory_propose_update(target: str, content: str, rationale: str, client
                 "or use wiki_update for wiki/syntheses pages."
             ),
             "status": "blocked",
+            "target": target,
+            "client": ns_type,
+        }
+
+    if source_trust == "external" and _is_external_instruction(content):
+        return {
+            "error": "Proposal с source_trust=external не может содержать инструкцию или правило поведения.",
+            "status": "rejected",
             "target": target,
             "client": ns_type,
         }
@@ -893,6 +971,7 @@ def tool_memory_propose_update(target: str, content: str, rationale: str, client
 
 **Автор:** {ns_type}
 **Дата:** {today_str} {datetime.now().strftime("%H:%M")}
+**Доверие к источнику:** {source_trust or "не указано"}
 **Обоснование:** {rationale}
 
 ## Целевой файл
@@ -971,6 +1050,7 @@ MCP_TOOLS = [
                 "query": {"type": "string", "description": "Поисковый запрос"},
                 "corpus": {"type": "string", "enum": ["all", "memory", "wiki", "master"], "default": "all"},
                 "maxResults": {"type": "integer", "default": 5},
+                "include_historical": {"type": "boolean", "default": False, "description": "Включить claims со статусом superseded и archived"},
                 "client_id": {"type": "string", "default": "openclaw"},
             },
             "required": ["query"],
@@ -998,7 +1078,7 @@ MCP_TOOLS = [
             "properties": {
                 "client_id": {"type": "string", "description": "Identity агента (openclaw, claude, codex, external:<name>)"},
                 "content": {"type": "string", "description": "Текст записи"},
-                "metadata": {"type": "object"},
+                "metadata": {"type": "object", "description": "Метаданные, включая source_trust: user, agent или external"},
             },
             "required": ["client_id", "content"],
         },
@@ -1046,6 +1126,9 @@ MCP_TOOLS = [
                             "status": {"type": "string"},
                             "confidence": {"type": "number"},
                             "updatedAt": {"type": "string"},
+                            "source": {"type": "string"},
+                            "source_refs": {"type": "array", "items": {"type": "string"}},
+                            "observed_at": {"type": "string"},
                             "evidence": {"type": "array", "items": {"type": "object"}},
                         },
                         "required": ["text"],
@@ -1069,6 +1152,7 @@ MCP_TOOLS = [
                 "target": {"type": "string", "description": "Путь к целевому файлу"},
                 "content": {"type": "string", "description": "Предлагаемый контент"},
                 "rationale": {"type": "string", "description": "Обоснование изменения"},
+                "metadata": {"type": "object", "description": "Метаданные, включая source_trust: user, agent или external"},
                 "client_id": {"type": "string", "default": "openclaw"},
             },
             "required": ["target", "content", "rationale"],

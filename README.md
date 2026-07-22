@@ -110,13 +110,13 @@ MCP_MEMORY_ROOT=/path/to/your/workspace mcp-memory
 
 | Tool | Описание |
 |------|----------|
-| `memory_search(query, corpus, maxResults)` | Поиск через ripgrep |
+| `memory_search(query, corpus, maxResults, include_historical)` | Поиск через ripgrep; по умолчанию скрывает claims со статусом `superseded`/`archived` |
 | `memory_get(path, from, lines)` | Чтение файла |
 | `memory_append(client_id, content, metadata)` | Запись в daily note |
 | `memory_list(corpus, pattern)` | Список файлов |
 | `wiki_get(slug)` | Чтение wiki-страницы |
 | `wiki_update(slug, content, claims, title, heading, client_id, create, refresh)` | Создание/обновление wiki-страницы: human note, structured claims и пересборка digest |
-| `memory_propose_update(target, content, rationale)` | Proposal для master |
+| `memory_propose_update(target, content, rationale, metadata)` | Proposal для master; `metadata.source_trust`: `user`/`agent`/`external` |
 | `memory_status()` | Статус namespace |
 
 ## Namespace-маршрутизация
@@ -145,6 +145,13 @@ MCP_MEMORY_ROOT=/path/to/your/workspace mcp-memory
 - Внешние клиенты пишут только в свой namespace.
 - Write-операции используют file lock (fcntl).
 - После записи — git commit (если репозиторий инициализирован).
+- Provenance: `source_trust` (`user`/`agent`/`external`) в metadata записей и
+  proposals; proposal с `source_trust=external`, сформулированный как инструкция
+  или правило поведения, отклоняется — защита от отравления памяти.
+- Claims поддерживают поля происхождения `source_refs` и `observed_at`,
+  они сохраняются через весь proposal flow.
+- `memory_search` по умолчанию не выдаёт claims со статусом `superseded` или
+  `archived`; полная история — через `include_historical=true`.
 
 ## Тесты
 
