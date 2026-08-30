@@ -7,3 +7,6 @@ __pycache__/
 *.session
 secrets*.json
 example-vault/
+build/
+*.egg-info/
+dist/

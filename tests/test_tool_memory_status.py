@@ -21,23 +21,25 @@ class ToolMemoryStatusTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = load_server()
 
-    def test_status_scans_dynamic_and_external_namespaces(self):
+    def test_status_reports_identity_and_write_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"
             wiki = Path(tmp) / "wiki"
-            (root / "memory/openclaw").mkdir(parents=True)
-            (root / "memory/custom").mkdir(parents=True)
-            (root / "memory/external/foo").mkdir(parents=True)
-            (root / "memory/openclaw/one.md").write_text("one", encoding="utf-8")
-            (root / "memory/custom/two.md").write_text("two", encoding="utf-8")
-            (root / "memory/external/foo/three.md").write_text("three", encoding="utf-8")
+            (root / "memory").mkdir(parents=True)
+            (root / "memory/one.md").write_text("one", encoding="utf-8")
+            with patch.multiple(self.server, MEMORY_ROOT=root, WIKI_ROOT=wiki, GIT_REPO=root):
+                openclaw = self.server.tool_memory_status("openclaw")
+                codex = self.server.tool_memory_status("codex")
+                unknown = self.server.tool_memory_status("stranger")
 
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root):
-                result = self.server.tool_memory_status()
-
-        self.assertEqual(result["namespaces"]["openclaw"]["dailyCount"], 1)
-        self.assertEqual(result["namespaces"]["custom"]["dailyCount"], 1)
-        self.assertEqual(result["namespaces"]["external:foo"]["dailyCount"], 1)
+        self.assertEqual(openclaw["client"], "openclaw")
+        self.assertEqual(openclaw["dailyCount"], 1)
+        self.assertTrue(openclaw["masterWrite"])
+        self.assertIn(str(root / "memory"), openclaw["writeDirs"])
+        self.assertEqual(codex["client"], "codex")
+        self.assertFalse(codex["masterWrite"])
+        self.assertTrue(codex["dailyFile"].startswith(str(root / "memory/codex/")))
+        self.assertIn("error", unknown)
 
 
 if __name__ == "__main__":

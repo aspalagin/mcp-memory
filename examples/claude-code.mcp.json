@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "memory": {
+      "command": "mcp-memory",
+      "env": {
+        "MCP_MEMORY_ROOT": "/path/to/your/workspace",
+        "MCP_MEMORY_CLIENT_ID": "claude"
+      }
+    }
+  }
+}

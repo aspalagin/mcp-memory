@@ -25,18 +25,18 @@ class ToolWikiTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"
             wiki = Path(tmp) / "wiki"
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "git_commit_tree", lambda *args, **kwargs: None):
+            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "git_commit", lambda *args, **kwargs: None):
                 update = self.server.tool_wiki_update(
                     slug="test-page",
                     title="Тестовая страница",
                     content="Тестовая заметка",
                     client_id="openclaw",
-                    refresh=False,
                 )
                 get = self.server.tool_wiki_get("test-page", client_id="openclaw")
 
         self.assertEqual(update["status"], "ok")
         self.assertTrue(update["created"])
+        self.assertNotIn("compiled", update)
         self.assertIn("Тестовая заметка", get["content"])
         self.assertTrue(get["path"].endswith("inbox/openclaw/test-page.md"))
 

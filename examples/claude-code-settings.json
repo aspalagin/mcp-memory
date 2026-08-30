@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "memory": {
-      "command": "python3",
-      "args": ["/path/to/mcp-memory/src/server.py"],
-      "env": {}
-    }
-  }
-}

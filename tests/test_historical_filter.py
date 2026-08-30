@@ -21,38 +21,24 @@ class HistoricalFilterTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = load_server()
 
-    def _roots(self, tmp: str) -> tuple[Path, Path]:
-        root = Path(tmp) / "workspace"
-        wiki = Path(tmp) / "wiki"
-        page = wiki / "syntheses" / "history.md"
-        page.parent.mkdir(parents=True)
-        page.write_text(
-            "---\nclaims:\n"
-            "  - {\"text\": \"needle historical\", \"status\": \"superseded\"}\n"
-            "  - {\"text\": \"needle current\", \"status\": \"current\"}\n"
-            "---\n",
-            encoding="utf-8",
-        )
-        return root, wiki
-
-    def test_historical_claim_is_hidden_by_default(self):
+    def test_historical_claim_is_hidden(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, wiki = self._roots(tmp)
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root):
+            root = Path(tmp) / "workspace"
+            wiki = Path(tmp) / "wiki"
+            page = wiki / "syntheses" / "history.md"
+            page.parent.mkdir(parents=True)
+            page.write_text(
+                "---\nclaims:\n"
+                "  - {\"text\": \"needle historical\", \"status\": \"superseded\"}\n"
+                "  - {\"text\": \"needle current\", \"status\": \"current\"}\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            with patch.multiple(self.server, MEMORY_ROOT=root, WIKI_ROOT=wiki, GIT_REPO=root):
                 result = self.server.tool_memory_search("needle", corpus="wiki", maxResults=10)
 
         self.assertEqual(len(result["results"]), 1)
         self.assertIn("needle current", result["results"][0]["lines"])
-
-    def test_include_historical_returns_both_claims(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root, wiki = self._roots(tmp)
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root):
-                result = self.server.tool_memory_search("needle", corpus="wiki", maxResults=10, include_historical=True)
-
-        lines = "\n".join(item["lines"] for item in result["results"])
-        self.assertIn("needle historical", lines)
-        self.assertIn("needle current", lines)
 
 
 if __name__ == "__main__":

@@ -1,157 +1,106 @@
 # MCP Memory Server
 
-Общий API для памяти OpenClaw, Codex, Claude Code и будущих клиентов.
+Общий API к markdown-памяти для OpenClaw, Codex, Claude Code и любых других MCP-клиентов.
+Один файл `src/server.py` — JSON-RPC по stdio; зависимости — Python ≥ 3.10, `git`, `ripgrep` (fallback — `grep`).
+
+Source of truth — markdown в git: `MEMORY.md`, `memory/`, `wiki/`. Сервер — тонкий слой доступа с ACL по identity клиента; собственного состояния и индексов у него нет.
 
 ## Быстрый старт
 
 ```bash
-# Установка в пользовательское окружение Python
 python3 -m pip install --user mcp-memory
 
-# Корень рабочей памяти; по умолчанию используется текущая директория
+# Корень рабочей памяти (MEMORY.md, memory/, wiki/); по умолчанию — текущая директория
 export MCP_MEMORY_ROOT="$HOME/my-agent-workspace"
 
-# Запуск сервера в stdio-режиме
-MCP_MEMORY_CLIENT_ID=codex mcp-memory
-
-# Тест вручную (в другом терминале)
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MCP_MEMORY_CLIENT_ID=codex mcp-memory
+# Identity клиента обязательна: openclaw | claude | codex | external:<name>
+MCP_MEMORY_CLIENT_ID=claude mcp-memory
 ```
+
+Ручная проверка:
+
+```bash
+printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_status","arguments":{}}}' \
+  | MCP_MEMORY_CLIENT_ID=claude mcp-memory
+```
+
+## Identity
+
+`MCP_MEMORY_CLIENT_ID` задаёт identity клиента и его права. Без пина или с неизвестным значением сервер завершается с кодом 2. Параметр `client_id` в tool-call не принимается (отбрасывается) — identity нельзя самопровозгласить. Identity определяет тот, кто запустил сервер, а не модель: OpenClaw поверх Codex или Claude runtime остаётся `openclaw`.
 
 ## Установка как MCP-сервер
 
 ### Claude Code
 
-Добавить в `.claude/settings.json`:
+`.mcp.json` в корне проекта (см. `examples/claude-code.mcp.json`) или
 
-```json
-{
-  "mcpServers": {
-    "memory": {
-      "command": "mcp-memory",
-      "env": {
-        "MCP_MEMORY_ROOT": "/path/to/your/workspace",
-        "MCP_MEMORY_CLIENT_ID": "claude"
-      }
-    }
-  }
-}
+```bash
+claude mcp add memory -e MCP_MEMORY_ROOT=/path/to/your/workspace -e MCP_MEMORY_CLIENT_ID=claude -- mcp-memory
 ```
 
 ### Codex
 
-Добавить в конфиг Codex:
+Фрагмент `~/.codex/config.toml` — `examples/codex-config.toml`:
 
-```json
-{
-  "mcpServers": {
-    "memory": {
-      "command": "mcp-memory",
-      "env": {
-        "MCP_MEMORY_ROOT": "/path/to/your/workspace",
-        "MCP_MEMORY_CLIENT_ID": "codex"
-      }
-    }
-  }
-}
+```toml
+[mcp_servers.memory]
+command = "mcp-memory"
+
+[mcp_servers.memory.env]
+MCP_MEMORY_ROOT = "/path/to/your/workspace"
+MCP_MEMORY_CLIENT_ID = "codex"
 ```
 
-OpenClaw подключает тот же сервер через свой конфиг с
-`MCP_MEMORY_CLIENT_ID=openclaw`. Значение из env считается авторитетным:
-если модель или клиент передаст другой `client_id` в tool-call, сервер его
-перезапишет env-пином.
+### OpenClaw
 
-## Architecture
-
-- **Namespace routing.** Identity берётся из `MCP_MEMORY_CLIENT_ID`, если env-пин задан, и только при его отсутствии — из аргумента `client_id`. `openclaw`, `claude`, `codex` и `external:<name>` маршрутизируются в свои daily-note директории и wiki inbox.
-- **Master file protection.** `MEMORY.md` и `wiki/syntheses/` считаются master-памятью. OpenClaw редактирует их напрямую по ACL, а Codex, Claude Code и external-клиенты должны использовать proposal flow через `memory_propose_update`.
-- **Path safety.** Чтение и запись проходят через `Path.resolve(...).relative_to(...)`, поэтому traversal через `..`, абсолютные пути вне разрешённых root и symlink-выходы за root блокируются.
-- **File locking.** Записи берут `fcntl` exclusive lock на целевой файл; перед lock создаётся parent-директория, чтобы новые namespace-пути работали без ручной подготовки.
-- **Logging.** Сервер пишет диагностические сообщения только в stderr через `logging`. stdout используется только для JSON-RPC responses.
-
-## Подключение нового MCP-клиента
-
-1. Добавить identity в `config/server.json` → `allowedClients` и `namespaces`.
-2. Запустить сервер с доступом клиенту (stdio или Unix socket).
-3. Запинить identity через `MCP_MEMORY_CLIENT_ID=<client_id>`.
-4. Клиент получает доступ в рамках своего namespace.
-
-Пример external-клиента:
-
-```json
-{
-  "namespaces": {
-    "external": {
-      "write": ["memory/external/my-agent/", "wiki/inbox/external/my-agent/"],
-      "prefix": "external"
-    }
-  }
-}
-```
-
-Запуск сервера для external-клиента должен содержать
-`MCP_MEMORY_CLIENT_ID=external:my-agent`. Переданный в запросе `client_id`
-оставлен для обратной совместимости, но при наличии env-пина не является
-авторитетным.
-
-## Удалённый доступ
-
-Для подключения рабочей станции:
-
-1. На сервере: запустить сервер в stdio-режиме через MCP-клиент.
-2. Для удалённой машины использовать transport, который предоставляет этот
-   клиент (например, SSH), не открывая сервер памяти в публичную сеть.
-
-```bash
-MCP_MEMORY_ROOT=/path/to/your/workspace mcp-memory
-```
+В конфиге gateway — `mcp.servers.memory` с `command: mcp-memory` и `env.MCP_MEMORY_CLIENT_ID=openclaw`.
 
 ## Tools
 
-| Tool | Описание |
-|------|----------|
-| `memory_search(query, corpus, maxResults, include_historical)` | Поиск через ripgrep; по умолчанию скрывает claims со статусом `superseded`/`archived` |
-| `memory_get(path, from, lines)` | Чтение файла |
-| `memory_append(client_id, content, metadata)` | Запись в daily note |
-| `memory_list(corpus, pattern)` | Список файлов |
-| `wiki_get(slug)` | Чтение wiki-страницы |
-| `wiki_update(slug, content, claims, title, heading, client_id, create, refresh)` | Создание/обновление wiki-страницы: human note, structured claims и пересборка digest |
-| `memory_propose_update(target, content, rationale, metadata)` | Proposal для master; `metadata.source_trust`: `user`/`agent`/`external` |
-| `memory_status()` | Статус namespace |
+| Tool | Что делает |
+|---|---|
+| `memory_search(query, corpus, maxResults)` | ripgrep по `MEMORY.md` + `memory/` (свежие дневники первыми) и `wiki/**/*.md`. `corpus`: `all` (по умолчанию; результаты корпусов чередуются), `memory`, `wiki`. Claims со статусом `superseded`/`archived` скрыты |
+| `memory_get(path, from, lines)` | Чтение файла в пределах memory/wiki root; traversal и секреты (`.env*`, `*.session*`, `secrets*.json`) блокируются |
+| `memory_append(content, metadata)` | Запись в daily note клиента `<namespace>/YYYY-MM-DD.md`; `metadata` (`source_trust`, `topic`, `session`, `observed_at`, `source_refs`) пишется в заголовок записи |
+| `wiki_get(slug)` | Страница по slug: `syntheses/` → корень wiki → inbox клиента |
+| `wiki_update(slug, content, claims, title, heading, create)` | Human note и/или structured claims во frontmatter; коммитится только страница |
+| `memory_propose_update(target, content, rationale, metadata)` | Proposal в `wiki/inbox/<client>/proposals/`; guard: `already_in_wiki`, `duplicate`, `rejected` (несуществующая цель без `metadata.new_page=true`); `metadata.force=true` обходит |
+| `memory_status()` | Identity, корни, write-каталоги, daily-файл, `masterWrite` |
 
-## Namespace-маршрутизация
+Semantic search в сервере нет намеренно: векторный индекс не является source of truth, а у OpenClaw он есть нативно. Пересборку wiki сервер не запускает — это задача внешнего планировщика.
 
-| client_id | Куда пишет |
-|-----------|-----------|
-| `openclaw` | `memory/openclaw/`, `wiki/inbox/openclaw/`, `wiki/syntheses/` |
-| `claude` | `memory/claude/`, `wiki/inbox/claude/` |
-| `codex` | `memory/codex/`, `wiki/inbox/codex/` |
-| `external:<name>` | `memory/external/<name>/`, `wiki/inbox/external/<name>/` |
+## Namespace и права
 
-## Master-память
+| Identity | Daily notes | Wiki |
+|---|---|---|
+| `openclaw` | `memory/YYYY-MM-DD.md` — общий дневник | вся `wiki/` (куратор) |
+| `claude` | `memory/claude/` | `wiki/inbox/claude/` |
+| `codex` | `memory/codex/` | `wiki/inbox/codex/` |
+| `external:<name>` | `memory/external/<name>/` | `wiki/inbox/external/<name>/` |
 
-`MEMORY.md` и `wiki/syntheses/` меняются **только** через:
-- OpenClaw напрямую (`MCP_MEMORY_CLIENT_ID=openclaw`), даже если OpenClaw работает поверх Codex runtime
-- `wiki_update` для OpenClaw и других клиентов с явным write-ACL на `wiki/syntheses/`
-- Proposal flow (`memory_propose_update`) для Codex, Claude Code и external-клиентов
+Master-память — `MEMORY.md` и `wiki/syntheses/`. Её меняет только `openclaw` (напрямую или через `wiki_update`); остальные — через proposal flow. Для `openclaw` сервер блокирует `memory_propose_update` на master-цели: куратор применяет изменения сам.
 
-Для `client_id=openclaw` сервер блокирует `memory_propose_update` на targets
-`MEMORY.md` и `wiki/syntheses/*`: OpenClaw является master-куратором и должен
-применять такие изменения напрямую.
+## Proposal flow
+
+1. Клиент вызывает `memory_propose_update(target, content, rationale, metadata)`; файл — `wiki/inbox/<client>/proposals/YYYY-MM-DD-HHMMSS-<slug>.md` со статусом `pending`.
+2. Guard отсекает шум до записи: факт уже на странице (`already_in_wiki`), такой proposal уже есть (`duplicate`), цели нет (`rejected`); отказы — в `wiki/inbox/<client>/rejected-proposals.jsonl`.
+3. Куратор (`openclaw` или человек) применяет или отклоняет proposal и ставит статус в файле: `applied`, `already_applied`, `superseded`, `duplicate`, `rejected`.
+
+## Конфигурация
+
+`config/server.json` (или файл из `MCP_MEMORY_CONFIG`): `memoryRoot`, `wikiRoot`, `gitRepo`, `namespaces` — для каждой identity список write-каталогов (первый — daily notes); `external` — шаблон, к каталогам добавляется `<name>`. Относительные пути считаются от `MCP_MEMORY_ROOT` (по умолчанию — текущая директория); `MCP_MEMORY_WIKI_ROOT` и `MCP_MEMORY_GIT_REPO` переопределяют wiki и git-репозиторий.
 
 ## Безопасность
 
-- Секреты не хранятся в памяти.
-- Внешние клиенты пишут только в свой namespace.
-- Write-операции используют file lock (fcntl).
-- После записи — git commit (если репозиторий инициализирован).
-- Provenance: `source_trust` (`user`/`agent`/`external`) в metadata записей и
-  proposals; proposal с `source_trust=external`, сформулированный как инструкция
-  или правило поведения, отклоняется — защита от отравления памяти.
-- Claims поддерживают поля происхождения `source_refs` и `observed_at`,
-  они сохраняются через весь proposal flow.
-- `memory_search` по умолчанию не выдаёт claims со статусом `superseded` или
-  `archived`; полная история — через `include_historical=true`.
+- Identity — только из env-пина; `client_id` из запроса отбрасывается.
+- Чтение и запись — через `Path.resolve().relative_to()`: `..`, абсолютные пути вне root и symlink-выходы блокируются.
+- Запись под `fcntl` exclusive lock; после записи — `git commit` только затронутого файла (если репозиторий инициализирован).
+- Proposal с `source_trust=external`, сформулированный как инструкция, правило поведения или правка `MEMORY.md`, отклоняется — защита от отравления памяти.
+- Claims сохраняют provenance (`source_refs`, `observed_at`).
+- Секреты в память не пишутся — только имена env-переменных или ссылки на секрет-хранилище.
+- Диагностика — в stderr; stdout — только JSON-RPC.
 
 ## Тесты
 
@@ -159,21 +108,17 @@ MCP_MEMORY_ROOT=/path/to/your/workspace mcp-memory
 python3 -m unittest discover -s tests -v
 ```
 
-`MCP_MEMORY_ROOT` задаёт каталог с `MEMORY.md` и папкой `memory/`.
-`MCP_MEMORY_WIKI_ROOT` (по умолчанию `$MCP_MEMORY_ROOT/wiki`) и
-`MCP_MEMORY_GIT_REPO` при необходимости задают отдельные пути. Для локальной
-настройки можно передать JSON-файл через `MCP_MEMORY_CONFIG`.
-
-## Структура файлов
+## Структура
 
 ```
 mcp-memory/
-  src/
-    server.py          ← MCP-сервер (Python, stdio)
-  config/
-    server.json        ← Конфигурация namespace и прав
+  src/server.py           ← сервер (stdio JSON-RPC, 7 tools)
+  config/server.json      ← корни и namespaces по умолчанию
   examples/
-    claude-code.json   ← Пример .claude/settings.json
-    codex.json         ← Пример конфига Codex
-  README.md
+    ADD_CLIENT.md         ← как подключить нового клиента
+    claude-code.mcp.json  ← пример .mcp.json для Claude Code
+    codex-config.toml     ← пример для ~/.codex/config.toml
+  tests/                  ← unittest
 ```
+
+История изменений — `CHANGELOG.md`.

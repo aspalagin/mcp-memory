@@ -21,44 +21,65 @@ class ToolMemoryAppendTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = load_server()
 
-    def test_append_without_metadata(self):
+    def _patched(self, tmp: str):
+        root = Path(tmp) / "workspace"
+        wiki = Path(tmp) / "wiki"
+        return root, patch.multiple(
+            self.server, MEMORY_ROOT=root, WIKI_ROOT=wiki, GIT_REPO=root,
+            today=lambda: "2026-07-01", git_commit=lambda *args, **kwargs: None,
+        )
+
+    def test_openclaw_appends_to_shared_diary(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            wiki = Path(tmp) / "wiki"
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "today", lambda: "2026-07-01"), patch.object(self.server, "git_commit", lambda *args, **kwargs: None):
+            root, patched = self._patched(tmp)
+            with patched:
                 result = self.server.tool_memory_append("openclaw", "Запись без metadata")
-
             content = Path(result["file"]).read_text(encoding="utf-8")
 
-        self.assertNotIn("---\nmetadata:", content)
-        self.assertIn("Запись без metadata", content)
+        self.assertEqual(Path(result["file"]), root / "memory/2026-07-01.md")
+        self.assertTrue(content.startswith("# 2026-07-01\n"))
+        self.assertIn("[openclaw]\nЗапись без metadata", content)
 
-    def test_append_with_metadata_creates_frontmatter(self):
+    def test_claude_appends_to_own_namespace(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            wiki = Path(tmp) / "wiki"
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "today", lambda: "2026-07-01"), patch.object(self.server, "git_commit", lambda *args, **kwargs: None):
+            root, patched = self._patched(tmp)
+            with patched:
+                result = self.server.tool_memory_append("claude", "Запись claude")
+
+        self.assertEqual(Path(result["file"]), root / "memory/claude/2026-07-01.md")
+        self.assertEqual(result["client"], "claude")
+
+    def test_metadata_is_inline_not_frontmatter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, patched = self._patched(tmp)
+            with patched:
                 result = self.server.tool_memory_append("openclaw", "Запись с metadata", {"topic": "unit", "count": 2})
-
             content = Path(result["file"]).read_text(encoding="utf-8")
 
-        self.assertIn("---\nmetadata:\n  topic: unit\n  count: 2\n---\n", content)
-        self.assertIn("Запись с metadata", content)
+        self.assertFalse(content.startswith("---"))
+        self.assertIn("[openclaw] (topic=unit, count=2)\nЗапись с metadata", content)
 
-    def test_append_with_metadata_merges_existing_frontmatter(self):
+    def test_existing_frontmatter_is_left_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "workspace"
-            wiki = Path(tmp) / "wiki"
-            target = root / "memory/openclaw/2026-07-01.md"
+            root, patched = self._patched(tmp)
+            target = root / "memory/2026-07-01.md"
             target.parent.mkdir(parents=True)
-            target.write_text("---\nmetadata:\n  old: yes\n---\n# 2026-07-01 — openclaw\n", encoding="utf-8")
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "today", lambda: "2026-07-01"), patch.object(self.server, "git_commit", lambda *args, **kwargs: None):
+            original = "---\nmetadata:\n  old: yes\n---\n# 2026-07-01\n"
+            target.write_text(original, encoding="utf-8")
+            with patched:
                 self.server.tool_memory_append("openclaw", "Новая запись", {"new": "ok"})
-
             content = target.read_text(encoding="utf-8")
 
-        self.assertIn("  old: yes", content)
-        self.assertIn("  new: ok", content)
+        self.assertTrue(content.startswith(original))
+        self.assertIn("(new=ok)\nНовая запись", content)
+
+    def test_empty_content_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, patched = self._patched(tmp)
+            with patched:
+                result = self.server.tool_memory_append("openclaw", "   ")
+
+        self.assertIn("error", result)
 
 
 if __name__ == "__main__":

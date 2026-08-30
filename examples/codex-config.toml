@@ -1,0 +1,7 @@
+# Фрагмент ~/.codex/config.toml
+[mcp_servers.memory]
+command = "mcp-memory"
+
+[mcp_servers.memory.env]
+MCP_MEMORY_ROOT = "/path/to/your/workspace"
+MCP_MEMORY_CLIENT_ID = "codex"

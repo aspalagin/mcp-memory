@@ -25,7 +25,7 @@ class ClaimProvenanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "workspace"
             wiki = Path(tmp) / "wiki"
-            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "git_commit_tree", lambda *args, **kwargs: None):
+            with patch.object(self.server, "MEMORY_ROOT", root), patch.object(self.server, "WIKI_ROOT", wiki), patch.object(self.server, "GIT_REPO", root), patch.object(self.server, "git_commit", lambda *args, **kwargs: None):
                 result = self.server.tool_wiki_update(
                     slug="provenance",
                     title="Проверка provenance",
@@ -35,7 +35,6 @@ class ClaimProvenanceTest(unittest.TestCase):
                         "observed_at": "2026-07-21",
                     }],
                     client_id="openclaw",
-                    refresh=False,
                 )
                 content = Path(result["file"]).read_text(encoding="utf-8")
 

@@ -91,7 +91,8 @@ class OpenClawMasterGuardTest(unittest.TestCase):
             tools = server.handle_list_tools({})["tools"]
 
         propose_tool = next(tool for tool in tools if tool["name"] == "memory_propose_update")
-        self.assertEqual(propose_tool["description"], "Создаёт proposal для изменения master-памяти")
+        self.assertTrue(propose_tool["description"].startswith("Создаёт proposal для изменения master-памяти"))
+        self.assertNotIn("OpenClaw НЕ должен", propose_tool["description"])
 
 
 if __name__ == "__main__":
