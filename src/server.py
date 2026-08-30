@@ -598,7 +598,7 @@ def tool_memory_append(client_id: str, content: str, metadata: Optional[dict[str
     target_file = target_dir / f"{today_str}.md"
 
     # Метаданные — только inline в заголовке записи; frontmatter файла не трогаем.
-    timestamp = datetime.now().strftime("%H:%M")
+    timestamp = datetime.now().astimezone().strftime("%H:%M %Z")  # с часовым поясом: дневник общий
     meta_str = ", ".join(f"{k}={v}" for k, v in metadata.items()) if metadata else ""
     entry = f"\n## {timestamp} [{ns_type}]" + (f" ({meta_str})" if meta_str else "")
     entry += f"\n{content}"
