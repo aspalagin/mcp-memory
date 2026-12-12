@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-memory"
-version = "0.2.0"
+version = "0.3.0"
 description = "Shared Markdown memory server for MCP clients"
 readme = "README.md"
 requires-python = ">=3.10"

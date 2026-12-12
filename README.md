@@ -8,7 +8,10 @@ Source of truth — markdown в git: `MEMORY.md`, `memory/`, `wiki/`. Серве
 ## Быстрый старт
 
 ```bash
-python3 -m pip install --user mcp-memory
+# Из корня проверенного checkout aspalagin/mcp-memory (Linux, Python ≥ 3.10)
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install .
 
 # Корень рабочей памяти (MEMORY.md, memory/, wiki/); по умолчанию — текущая директория
 export MCP_MEMORY_ROOT="$HOME/my-agent-workspace"
@@ -61,15 +64,31 @@ MCP_MEMORY_CLIENT_ID = "codex"
 
 | Tool | Что делает |
 |---|---|
-| `memory_search(query, corpus, maxResults)` | ripgrep по `MEMORY.md` + `memory/` (свежие дневники первыми) и `wiki/**/*.md`. `corpus`: `all` (по умолчанию; результаты корпусов чередуются), `memory`, `wiki`. Claims со статусом `superseded`/`archived` скрыты |
+| `memory_search(query, corpus, maxResults, mode)` | Поиск по дневникам и wiki. Корпус: `all`, `memory` или `wiki`. Режим: `auto`, `question` или `regex`. Архивные claims отбрасываются до лимита |
 | `memory_get(path, from, lines)` | Чтение файла в пределах memory/wiki root; traversal и секреты (`.env*`, `*.session*`, `secrets*.json`) блокируются |
 | `memory_append(content, metadata)` | Запись в daily note клиента `<namespace>/YYYY-MM-DD.md`; `metadata` (`source_trust`, `topic`, `session`, `observed_at`, `source_refs`) пишется в заголовок записи |
 | `wiki_get(slug)` | Страница по slug: `syntheses/` → корень wiki → inbox клиента |
-| `wiki_update(slug, content, claims, title, heading, create)` | Human note и/или structured claims во frontmatter; коммитится только страница |
+| `wiki_update(slug, content, claims, title, heading, create, state, entity_type, aliases)` | Добавить заметку и/или факты, заменить состояние. Принимает хотя бы одно из `content`, `claims`, `state`. Коммитится только страница |
 | `memory_propose_update(target, content, rationale, metadata)` | Proposal в `wiki/inbox/<client>/proposals/`; guard: `already_in_wiki`, `duplicate`, `rejected` (несуществующая цель без `metadata.new_page=true`); `metadata.force=true` обходит |
 | `memory_status()` | Identity, корни, write-каталоги, daily-файл, `masterWrite` |
 
+### Поиск по вопросу и по шаблону
+
+- `auto` (по умолчанию) распознаёт типичные вопросы по началу фразы или `?` в конце предложения. Для неоднозначного текста с операторами шаблона укажи режим явно.
+- `question` ищет по словам, а не по буквальной фразе. Пример: `{"query":"Когда назначили переезд Альфы?","mode":"question"}`. Учитываются до 12 разных основ, частота в найденных строках, близость слов и дата, в том числе в имени дневника. При `corpus=all` порядок общий для памяти и wiki. Возвращается фрагмент до 200 символов, а не сгенерированный ответ. Это локальный лексический поиск без модели и внешних запросов.
+- `regex` передаёт выражение в ripgrep (резервный вариант — GNU grep ERE, синтаксис может отличаться). Сначала `MEMORY.md`, затем дневники по дате, при `all` строки памяти чередуются с wiki. Неверное выражение отличается от отсутствия совпадений. Для клиентов, всегда передающих регулярные выражения, явно выбери `mode="regex"`.
+
+Оба режима отбирают результаты после просмотра совпадений, без прежнего ограничения в три строки на файл. Уточнить контекст можно через `memory_get` по пути и номеру строки.
+
 Semantic search в сервере нет намеренно: векторный индекс не является source of truth, а у OpenClaw он есть нативно. Пересборку wiki сервер не запускает — это задача внешнего планировщика.
+
+## Обновление wiki
+
+Явный путь, например `syntheses/roadmap`, указывает на одну страницу. `state` заменяет только блок `## Состояние`; пустой `state` не очищает его. Для новой страницы `entities/` укажи `entity_type`: `person`, `organization`, `project` или `media`. Поле `aliases` при создании принимает список строк. Поле `claims` в заголовке страницы поддерживает блочный список и `[]`, это не универсальный парсер YAML.
+
+При обновлении `wiki_update` блокирует каталог, пишет временный файл рядом со страницей, выполняет `fsync`, атомарную замену и `fsync` каталога. Существующий читатель видит старую версию, новый — старую или новую целиком. Поддерживаются обычные файлы без символических и дополнительных жёстких ссылок. Новая страница доступна только владельцу; при замене сохраняются владелец, группа и биты прав, но не гарантируется перенос расширенных атрибутов. После аварийной остановки может остаться скрытый `.mcp-*.tmp`.
+
+`durabilityWarning` означает: страница уже заменена, но сохранение записи каталога на диск не подтверждено. При `gitError` файл уже записан, но коммит не подтверждён. В обоих случаях сначала проверь файл и Git, **не повторяй добавление**. Файл и Git не образуют одну транзакцию. Перед совместной работой переподключи старые процессы: они не используют блокировку каталога. Внешние редакторы без `flock` могут конфликтовать с сервером.
 
 ## Namespace и права
 

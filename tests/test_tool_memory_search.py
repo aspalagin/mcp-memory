@@ -74,6 +74,62 @@ class ToolMemorySearchTest(unittest.TestCase):
         self.assertTrue(any("/memory" in path or path.endswith("MEMORY.md") for path in paths))
         self.assertTrue(any("/wiki/" in path for path in paths))
 
+    def test_limit_one_uses_date_not_namespace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wiki = self._roots(tmp)
+            with self._patched(root, wiki):
+                result = self.server.tool_memory_search('needle-memory (new|claude)', 'memory', 1)
+        self.assertEqual([r['lines'] for r in result['results']], ['needle-memory new'])
+
+    def test_history_does_not_hide_its_neighbor_or_exhaust_the_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wiki = self._roots(tmp)
+            (wiki / 'page.md').write_text(
+                '---\nclaims:\n'
+                '  - {"text":"match first","status":"active"}\n'
+                '  - {"text":"match old","status":"archived"}\n'
+                '  - text: match stale\n    evidence:\n      - note: match reference\n    status: superseded\n'
+                '  - {"text":"match last","status":"active"}\n---\n', encoding='utf-8',
+            )
+            with self._patched(root, wiki):
+                result = self.server.tool_memory_search('match', 'wiki', 2)
+        self.assertEqual([r['line_number'] for r in result['results']], [3, 9])
+
+    def test_grep_preserves_colons_line_numbers_and_claim_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wiki = self._roots(tmp)
+            page = wiki / 'one:two.md'
+            page.write_text('---\nclaims:\n  - text: fact old\n    status: archived\n---\nfact: current\n', encoding='utf-8')
+            with self._patched(root, wiki), patch.object(self.server, 'RG_BIN', None):
+                result = self.server.tool_memory_search('fact', 'wiki')
+        self.assertEqual([(r['path'], r['line_number'], r['lines']) for r in result['results']],
+                         [(str(page), 6, 'fact: current')])
+
+    def test_bad_regex_differs_from_no_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wiki = self._roots(tmp)
+            with self._patched(root, wiki):
+                for engine in (self.server.RG_BIN, None):
+                    with self.subTest(engine=engine), patch.object(self.server, 'RG_BIN', engine):
+                        self.assertIn('error', self.server.tool_memory_search('['))
+                        empty = self.server.tool_memory_search('not-in-data')
+                        self.assertNotIn('error', empty)
+                        self.assertEqual(empty['results'], [])
+
+    def test_explicit_wiki_paths_agree_for_both_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, wiki = self._roots(tmp)
+            (wiki / 'entities').mkdir()
+            (wiki / 'entities/a.md').write_text('one\ntwo', encoding='utf-8')
+            (wiki / 'syntheses/entities').mkdir()
+            (wiki / 'syntheses/entities/a.md').write_text('other', encoding='utf-8')
+            with self._patched(root, wiki):
+                direct = self.server.tool_memory_get('wiki/entities/a.md', 2, 1)
+                page = self.server.tool_wiki_get('entities/a')
+        self.assertEqual(direct['content'], 'two')
+        self.assertEqual(page['content'], 'one\ntwo')
+        self.assertEqual(page['path'], direct['path'])
+
     def test_invalid_corpus_is_an_error(self):
         result = self.server.tool_memory_search("needle", corpus="master")
         self.assertIn("error", result)
