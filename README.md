@@ -8,7 +8,10 @@ Source of truth — markdown в git: `MEMORY.md`, `memory/`, `wiki/`. Серве
 ## Быстрый старт
 
 ```bash
-python3 -m pip install --user mcp-memory
+# Из корня проверенного checkout aspalagin/mcp-memory (Linux, Python ≥ 3.10)
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install .
 
 # Корень рабочей памяти (MEMORY.md, memory/, wiki/); по умолчанию — текущая директория
 export MCP_MEMORY_ROOT="$HOME/my-agent-workspace"
@@ -65,11 +68,21 @@ MCP_MEMORY_CLIENT_ID = "codex"
 | `memory_get(path, from, lines)` | Чтение файла в пределах memory/wiki root; traversal и секреты (`.env*`, `*.session*`, `secrets*.json`) блокируются |
 | `memory_append(content, metadata)` | Запись в daily note клиента `<namespace>/YYYY-MM-DD.md`; `metadata` (`source_trust`, `topic`, `session`, `observed_at`, `source_refs`) пишется в заголовок записи |
 | `wiki_get(slug)` | Страница по slug: `syntheses/` → корень wiki → inbox клиента |
-| `wiki_update(slug, content, claims, title, heading, create)` | Human note и/или structured claims во frontmatter; коммитится только страница |
+| `wiki_update(slug, content, claims, title, heading, create, state, entity_type, aliases)` | Добавить заметку и/или факты, заменить состояние. Принимает хотя бы одно из `content`, `claims`, `state`. Коммитится только страница |
 | `memory_propose_update(target, content, rationale, metadata)` | Proposal в `wiki/inbox/<client>/proposals/`; guard: `already_in_wiki`, `duplicate`, `rejected` (несуществующая цель без `metadata.new_page=true`); `metadata.force=true` обходит |
 | `memory_status()` | Identity, корни, write-каталоги, daily-файл, `masterWrite` |
 
+`memory_search` ищет по регулярному выражению, а не по смыслу. Выдели из вопроса ключевую фразу или имя объекта. Используй `wiki_get` или `memory_get` для проверки контекста. Неверное выражение отличается от отсутствия совпадений. Резервный GNU grep использует расширенные регулярные выражения, не все конструкции ripgrep эквивалентны.
+
 Semantic search в сервере нет намеренно: векторный индекс не является source of truth, а у OpenClaw он есть нативно. Пересборку wiki сервер не запускает — это задача внешнего планировщика.
+
+## Обновление wiki
+
+Явный путь, например `syntheses/roadmap`, указывает на одну страницу. `state` заменяет только блок `## Состояние`; пустой `state` не очищает его. Для новой страницы `entities/` укажи `entity_type`: `person`, `organization`, `project` или `media`. Поле `aliases` при создании принимает список строк. Поле `claims` в заголовке страницы поддерживает блочный список и `[]`, это не универсальный парсер YAML.
+
+При обновлении `wiki_update` блокирует каталог, пишет временный файл рядом со страницей, выполняет `fsync`, атомарную замену и `fsync` каталога. Существующий читатель видит старую версию, новый — старую или новую целиком. Поддерживаются обычные файлы без символических и дополнительных жёстких ссылок. Новая страница доступна только владельцу; при замене сохраняются владелец, группа и биты прав, но не гарантируется перенос расширенных атрибутов. После аварийной остановки может остаться скрытый `.mcp-*.tmp`.
+
+`durabilityWarning` означает: страница уже заменена, но сохранение записи каталога на диск не подтверждено. При `gitError` файл уже записан, но коммит не подтверждён. В обоих случаях сначала проверь файл и Git, **не повторяй добавление**. Файл и Git не образуют одну транзакцию. Перед совместной работой переподключи старые процессы: они не используют блокировку каталога. Внешние редакторы без `flock` могут конфликтовать с сервером.
 
 ## Namespace и права
 
