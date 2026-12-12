@@ -37,6 +37,25 @@ class StdioTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in responses], [0, 1])
         self.assertEqual(responses[1]["result"], {})
 
+    def test_question_and_regex_modes_over_stdio(self):
+        (self.root / "memory").mkdir()
+        (self.root / "memory/2026-02-01.md").write_text("Orbit test passed in 15 minutes")
+        query = "How long did the Orbit test take?"
+        listing, *results = self.exchange(
+            {"method": "tools/list", "id": 0},
+            *({"method": "tools/call", "id": i, "params": {"name": "memory_search",
+                "arguments": {"query": query, **args}}}
+              for i, args in enumerate(({}, {"mode": "regex"}, {"mode": "question"}), 1)),
+        )
+        search = next(t for t in listing["result"]["tools"] if t["name"] == "memory_search")
+        self.assertEqual(search["inputSchema"]["properties"]["mode"]["default"], "auto")
+        for response, size in zip(results, (1, 0, 1)):
+            self.assertFalse(response["result"]["isError"])
+            payload = json.loads(response["result"]["content"][0]["text"])
+            self.assertEqual(len(payload["results"]), size)
+            if size:
+                self.assertIn("15 minutes", payload["results"][0]["lines"])
+
     def test_bad_arguments_are_not_an_internal_error(self):
         malformed, wrong_type, ok = self.exchange(
             {"method": "tools/call", "id": 1, "params": {"name": "memory_status", "arguments": []}},

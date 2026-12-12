@@ -15,11 +15,16 @@ import os
 import sys
 import fcntl
 import logging
+import math
 import shutil
 import stat
 import subprocess
 import tempfile
 import re
+from bisect import insort
+from collections import Counter
+from collections.abc import Iterator
+from heapq import nsmallest
 from datetime import datetime, timezone
 from itertools import zip_longest
 from pathlib import Path
@@ -576,20 +581,17 @@ def _historical_lines(path: Path) -> set[int]:
     return hidden
 
 
-def _search_files(query: str, root: Path, *, wiki_limit: int = 0) -> list[dict[str, Any]]:
-    """Оба движка выдают путь NUL номер:строка; не загружаем весь вывод в память."""
+def _matching_lines(pattern: str, root: Path, wiki: bool) -> Iterator[tuple[str, int, str]]:
+    """Поток совпадений без ограничения на файл. Оба движка: путь NUL номер:строка."""
     if not root.exists():
-        return []
-    if not _is_under(root, WIKI_ROOT if wiki_limit else MEMORY_ROOT):
+        return
+    if not _is_under(root, WIKI_ROOT if wiki else MEMORY_ROOT):
         raise PermissionError("Access denied: invalid search root")
     if RG_BIN:
         cmd = [RG_BIN, "--no-config", "--no-heading", "--max-filesize", "2M", "-g", "*.md"]
     else:
         cmd = ["grep", "-rE", "--include=*.md"]
-    if not wiki_limit:
-        cmd += ["-m", "3"]
-    cmd += ["-inH", "--null", "--color=never", "-e", query, "--", str(root)]
-    results = []
+    cmd += ["-inH", "--null", "--color=never", "-e", pattern, "--", str(root)]
     previous = None
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
         timer = Timer(15, proc.kill)
@@ -603,74 +605,193 @@ def _search_files(query: str, root: Path, *, wiki_limit: int = 0) -> list[dict[s
                 if filename != previous:
                     previous = filename
                     path = Path(os.fsdecode(filename))
-                    count = 0
-                    if _looks_sensitive(path) or (wiki_limit and not _is_under(path, WIKI_ROOT)):
-                        count = 3
-                        continue
-                    hidden = _historical_lines(path) if wiki_limit else set()
-                if count >= 3 or int(number) in hidden:
-                    continue
-                count += 1
-                results.append({
-                    "path": str(path), "abs_path": str(path), "line_number": int(number),
-                    "lines": line.decode("utf-8", errors="replace").strip()[:200],
-                    "source": "ripgrep" if RG_BIN else "grep",
-                })
-                if wiki_limit and len(results) >= wiki_limit:
-                    return results
+                    skip = _looks_sensitive(path) or (wiki and not _is_under(path, WIKI_ROOT))
+                    hidden = _historical_lines(path) if wiki and not skip else set()
+                if not skip and int(number) not in hidden:
+                    yield str(path), int(number), line.decode("utf-8", errors="replace").strip()
             code = proc.wait()
-            if code not in (0, 1):  # 1 — корректный запрос без совпадений
+            if code not in (0, 1):
                 reason = "timeout" if code < 0 else "check regex and file access"
                 raise RuntimeError(f"{Path(cmd[0]).name} search failed: {reason}")
         finally:
             timer.cancel()
-            proc.kill()  # при раннем выходе по лимиту не сканируем остаток wiki
-    return results
+            proc.kill()
 
 
-def _diary_key(hit: dict[str, Any]) -> tuple[str, str]:
-    path = hit["path"]
-    date = re.match(r"\d{4}-\d{2}-\d{2}", os.path.basename(path))
-    return (date[0] if date else "", path)
+_QUESTION = re.compile(
+    r"^(?:(?:в|на|под|при|из|с|по|для|у|о|от|к|за)\s+)?"
+    r"(?:как(?:о[йеямг][а-я]*|и[ехм][а-я]*|ая|ую)?|где|когда|почему|зачем|кто|что|сколько|"
+    r"чем|чей|куда|откуда|назови|напомни|who|what|when|where|why|which|how)\s", re.I)
+_STOP_WORDS = set("""
+как какой какого какая какую какое каких каким какими какие котором который которой каком где что кто
+чем сколько когда почему зачем при после перед без или это для через под над про его она они мне
+был была было были есть будет должен должна должны нужен нужна надо нужно можно напомни назови
+what which how when where who why the was were are does did has have and for from with about this that
+is an of it to on by do at as in if or can its there please tell me could would should
+""".split())
+_ENDING = re.compile(r"(?:иями|ами|ями|ого|его|ому|ему|ыми|ими|ение|ения|ать|ить|или|лась|лся|"
+                     r"ых|их|ым|им|ый|ий|ая|яя|ое|ее|ие|ые|ой|ей|ую|ом|ем|ов|ев|ам|ям|ах|ях|ет|ют|а|я|у|ю|ы|и|е|о|ь)$")
+_MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+_DAY = re.compile(r"\b(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b")
 
 
-def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5) -> dict[str, Any]:
-    """Сначала MEMORY.md и свежие дневники; wiki чередуется с памятью."""
+def _question_terms(query: str) -> tuple[list[str], str]:
+    """До 12 различных основ. Знаки в именах и версиях не являются операторами regex."""
+    text = query.lower().replace("ё", "е")
+    date = ""
+    if match := re.search(r"\b\d{4}-\d{2}-\d{2}\b", text):
+        date = match[0]
+        text = text.replace(date, " ")
+    elif match := _DAY.search(text):
+        date = f"-{_MONTHS.index(match[2]) + 1:02d}-{int(match[1]):02d}"
+        text = _DAY.sub(" ", text)
+    terms = []
+    for word in re.findall(r"[^\W_]+(?:[._-][^\W_]+)*", text):
+        if word in _STOP_WORDS or len(word) < 3 and not word.isascii():
+            continue
+        if len(word) < 2 or word.isdecimal() and len(word) < 3:
+            continue
+        stem = _ENDING.sub("", word)
+        term = stem if len(stem) >= 4 else word
+        if term not in terms and len(term) <= 80:
+            terms.append(term)
+        if len(terms) == 12:
+            break
+    return terms, date
+
+
+def _excerpt(line: str, start: int, end: int) -> str:
+    # Не теряем совпадение в длинных записях. Показываем непрерывный фрагмент.
+    offset = 0 if end <= 200 else max(end - 200, min(start - 50, len(line) - 200))
+    return line[offset:offset + 200]
+
+
+def _window(line: str, matcher: re.Pattern) -> tuple[frozenset[str], int, str] | None:
+    """Наиболее плотное окно из 200 символов с максимумом разных терминов."""
+    active = {}
+    best = None
+    for match in matcher.finditer(line.lower().replace("ё", "е")):
+        active[match[0]] = match.start()
+        active = {k: v for k, v in active.items() if match.end() - v <= 200}
+        start = min(active.values())
+        span = match.end() - start
+        if best is None or (len(active), -span) > (len(best[0]), -best[1]):
+            best = frozenset(active), span, _excerpt(line, start, match.end())
+    return best
+
+
+def _line_quality(line: str) -> float:
+    if line.startswith(("#", "<!--", "id:", "aliases:", "sourceIds:", "updatedAt:")):
+        return -0.75
+    if line.startswith(('- {', '{"')) or len(line) > 500:
+        return -0.35
+    return 0.15 if 15 <= len(line) <= 250 else 0.0
+
+
+def _date_order(path: str) -> int:
+    match = re.match(r"\d{4}-\d{2}-\d{2}", os.path.basename(path))
+    return -int(match[0].replace("-", "")) if match else 0
+
+
+def _rank_questions(query: str, roots: list[tuple[Path, bool]], limit: int) -> list:
+    terms, date = _question_terms(query)
+    if not terms:
+        return []
+    # В Python исполняются только экранированные слова, не пользовательский regex.
+    alternatives = "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+    matcher = re.compile(r"(?<![а-яa-z0-9])(?:" + alternatives + ")")
+    pattern = alternatives.replace("е", "[её]")
+    if RG_BIN:  # диапазон а-я в GNU grep зависит от локали; matcher проверит границу сам
+        pattern = "(^|[^а-яёa-z0-9])(" + pattern + ")"
+    frequencies = Counter()
+    groups = {}
+    total = 0
+    for root, wiki in roots:
+        for path, number, line in _matching_lines(pattern, root, wiki):
+            found = _window(line, matcher)
+            if not found:
+                continue
+            matched, span, snippet = found
+            frequencies.update(matched)
+            total += 1
+            bonus = _line_quality(line) + 0.5 * (1 - span / 200)
+            if date and (date in os.path.basename(path) or date in snippet):
+                bonus += 3
+            # Одинаковый набор терминов получит одинаковый IDF. Достаточно
+            # хранить лучшие k для каждой группы, а не все совпадения корпуса.
+            top = groups.setdefault(matched, [])
+            item = (-bonus, _date_order(path) if not wiki else 0, path, number, snippet)
+            if len(top) < limit or item < top[-1]:
+                insort(top, item)
+                if len(top) > limit:
+                    top.pop()
+    weights = {t: 1 + math.log((total + 1) / (n + 1)) for t, n in frequencies.items()}
+    ranked = []
+    for matched, top in groups.items():
+        score = math.fsum(weights[t] for t in matched)
+        ranked.extend(((neg_bonus - score, order), path, n, s) for neg_bonus, order, path, n, s in top)
+    return nsmallest(limit, ranked)
+
+
+def _rank_regex(query: str, roots: list[tuple[Path, bool]], limit: int) -> list:
+    # Совместимость: MEMORY.md, затем дневники по дате; корпуса чередуются.
+    anchors = sorted(re.findall(r"[\w-]{3,}", query.lower()), key=len, reverse=True)[:4]
+
+    def candidates(root, wiki):
+        for path, number, line in _matching_lines(query, root, wiki):
+            snippet = line[:200]
+            if len(line) > 200:
+                lower = line.lower()
+                for anchor in anchors:
+                    start = lower.find(anchor)
+                    if start != -1:
+                        snippet = _excerpt(line, start, start + min(len(anchor), 200))
+                        break
+            order = 0 if wiki else _date_order(path)
+            yield (order, -_line_quality(line)), path, number, snippet
+
+    memory, wiki_hits = [], []
+    for root, wiki in roots:
+        dest = wiki_hits if wiki else memory
+        if len(dest) < limit:
+            dest.extend(nsmallest(limit - len(dest), candidates(root, wiki)))
+    return [hit for pair in zip_longest(memory, wiki_hits) for hit in pair if hit is not None]
+
+
+def tool_memory_search(query: str, corpus: str = "all", maxResults: int = 5, mode: str = "auto") -> dict[str, Any]:
+    """Вопросы ранжируются по всем источникам; точные выражения обслуживает rg/grep."""
     reply = {"query": query, "corpus": corpus, "results": []}
     if corpus not in ("all", "memory", "wiki"):
         return {**reply, "error": f"invalid corpus: {corpus}"}
+    if mode not in ("auto", "regex", "question"):
+        return {**reply, "error": f"invalid mode: {mode}"}
     if not isinstance(query, str) or not query.strip():
         return {**reply, "error": "query is required"}
+    roots = []
+    if corpus != "wiki":
+        roots.extend([(MEMORY_ROOT / "MEMORY.md", False), (MEMORY_ROOT / "memory", False)])
+    if corpus != "memory":
+        roots.append((WIKI_ROOT, True))
+    question = mode == "question" or (
+        mode == "auto" and not re.search(r"[\\^$*+|{}()\[\]]", query)
+        and (_QUESTION.match(query.strip()) or query.rstrip().endswith("?") and " " in query)
+    )
     try:
         limit = max(1, int(maxResults))
-        memory_hits = []
-        if corpus != "wiki":
-            memory_hits = _search_files(query, MEMORY_ROOT / "MEMORY.md")
-            if len(memory_hits) < limit:
-                diaries = _search_files(query, MEMORY_ROOT / "memory")
-                # Проверяем разрешённость пути до выдачи, но после сортировки:
-                # для первых пяти результатов не нужны тысячи resolve().
-                for hit in sorted(diaries, key=_diary_key, reverse=True):
-                    if _is_under(Path(hit["path"]), MEMORY_ROOT):
-                        memory_hits.append(hit)
-                        if len(memory_hits) >= limit:
-                            break
-        wiki_hits = _search_files(query, WIKI_ROOT, wiki_limit=limit) if corpus != "memory" else []
+        rank = _rank_questions if question else _rank_regex
+        seen = set()
+        for _, path, number, snippet in rank(query, roots, limit):
+            if (path, number) in seen or not _is_read_allowed(Path(path)):
+                continue
+            seen.add((path, number))
+            reply["results"].append({"path": path, "abs_path": path, "line_number": number,
+                                     "lines": snippet, "source": "ripgrep" if RG_BIN else "grep"})
+            if len(seen) == limit:
+                break
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return {**reply, "error": str(exc)}
-
-    seen = set()
-    for pair in zip_longest(memory_hits, wiki_hits):
-        for hit in pair:
-            if hit is None:
-                continue
-            key = (hit["path"], hit["line_number"])
-            if key not in seen:
-                seen.add(key)
-                reply["results"].append(hit)
-                if len(seen) == limit:
-                    return reply
     return reply
+
 
 def tool_memory_get(path: str, from_line: int = 1, lines: int = 100) -> dict[str, Any]:
     """Читает файл памяти. Только в пределах memory/wiki root, без traversal и секретов."""
@@ -1202,13 +1323,15 @@ TOOLS = {
 MCP_TOOLS = [
     {
         "name": "memory_search",
-        "description": "Поиск по памяти (MEMORY.md, memory/) и wiki через ripgrep. При corpus=all результаты обоих корпусов чередуются; claims со статусом superseded/archived скрыты",
+        "description": "Локальный поиск по памяти и wiki. Вопросы ранжируются по совпадениям в строке, запросы regex чередуют корпуса. Архивные claims скрыты.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Поисковый запрос (regex ripgrep, без учёта регистра)"},
+                "query": {"type": "string", "description": "Вопрос или регулярное выражение, без учёта регистра"},
                 "corpus": {"type": "string", "enum": ["all", "memory", "wiki"], "default": "all"},
                 "maxResults": {"type": "integer", "default": 5},
+                "mode": {"type": "string", "enum": ["auto", "regex", "question"], "default": "auto",
+                         "description": "auto распознаёт вопросы, regex сохраняет синтаксис rg, question ищет по словам"},
             },
             "required": ["query"],
         },

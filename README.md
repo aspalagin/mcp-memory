@@ -64,7 +64,7 @@ MCP_MEMORY_CLIENT_ID = "codex"
 
 | Tool | Что делает |
 |---|---|
-| `memory_search(query, corpus, maxResults)` | ripgrep по `MEMORY.md` + `memory/` (свежие дневники первыми) и `wiki/**/*.md`. `corpus`: `all` (по умолчанию; результаты корпусов чередуются), `memory`, `wiki`. Claims со статусом `superseded`/`archived` скрыты |
+| `memory_search(query, corpus, maxResults, mode)` | Поиск по дневникам и wiki. Корпус: `all`, `memory` или `wiki`. Режим: `auto`, `question` или `regex`. Архивные claims отбрасываются до лимита |
 | `memory_get(path, from, lines)` | Чтение файла в пределах memory/wiki root; traversal и секреты (`.env*`, `*.session*`, `secrets*.json`) блокируются |
 | `memory_append(content, metadata)` | Запись в daily note клиента `<namespace>/YYYY-MM-DD.md`; `metadata` (`source_trust`, `topic`, `session`, `observed_at`, `source_refs`) пишется в заголовок записи |
 | `wiki_get(slug)` | Страница по slug: `syntheses/` → корень wiki → inbox клиента |
@@ -72,7 +72,13 @@ MCP_MEMORY_CLIENT_ID = "codex"
 | `memory_propose_update(target, content, rationale, metadata)` | Proposal в `wiki/inbox/<client>/proposals/`; guard: `already_in_wiki`, `duplicate`, `rejected` (несуществующая цель без `metadata.new_page=true`); `metadata.force=true` обходит |
 | `memory_status()` | Identity, корни, write-каталоги, daily-файл, `masterWrite` |
 
-`memory_search` ищет по регулярному выражению, а не по смыслу. Выдели из вопроса ключевую фразу или имя объекта. Используй `wiki_get` или `memory_get` для проверки контекста. Неверное выражение отличается от отсутствия совпадений. Резервный GNU grep использует расширенные регулярные выражения, не все конструкции ripgrep эквивалентны.
+### Поиск по вопросу и по шаблону
+
+- `auto` (по умолчанию) распознаёт типичные вопросы по началу фразы или `?` в конце предложения. Для неоднозначного текста с операторами шаблона укажи режим явно.
+- `question` ищет по словам, а не по буквальной фразе. Пример: `{"query":"Когда назначили переезд Альфы?","mode":"question"}`. Учитываются до 12 разных основ, частота в найденных строках, близость слов и дата, в том числе в имени дневника. При `corpus=all` порядок общий для памяти и wiki. Возвращается фрагмент до 200 символов, а не сгенерированный ответ. Это локальный лексический поиск без модели и внешних запросов.
+- `regex` передаёт выражение в ripgrep (резервный вариант — GNU grep ERE, синтаксис может отличаться). Сначала `MEMORY.md`, затем дневники по дате, при `all` строки памяти чередуются с wiki. Неверное выражение отличается от отсутствия совпадений. Для клиентов, всегда передающих регулярные выражения, явно выбери `mode="regex"`.
+
+Оба режима отбирают результаты после просмотра совпадений, без прежнего ограничения в три строки на файл. Уточнить контекст можно через `memory_get` по пути и номеру строки.
 
 Semantic search в сервере нет намеренно: векторный индекс не является source of truth, а у OpenClaw он есть нативно. Пересборку wiki сервер не запускает — это задача внешнего планировщика.
 
